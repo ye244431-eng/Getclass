@@ -10,64 +10,137 @@ on:
         description: "Release version (e.g. 1.0.0)"
         required: false
         default: "1.0.0"
+      platforms:
+        description: "Target platforms to build"
+        required: false
+        default: "all"
+        type: choice
+        options:
+          - all
+          - macos-linux
+          - macos
+          - linux
+          - windows
+      upload_to_tag:
+        description: "Existing release tag to attach built assets to (e.g. v1.0.0; leave empty to only upload workflow artifacts)"
+        required: false
+        default: ""
 
 permissions:
   contents: write
 
 jobs:
+  prepare:
+    name: Prepare Build Matrix
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.set-matrix.outputs.matrix }}
+    steps:
+      - name: Compute build matrix
+        id: set-matrix
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PLATFORMS: ${{ inputs.platforms || 'all' }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+
+          all_targets = [
+              {
+                  "runner": "windows-latest",
+                  "os_label": "windows",
+                  "electron_os": "windows",
+                  "electron_platform": "win32",
+                  "arch_label": "amd64",
+                  "electron_arch": "x64",
+                  "build_installer": True,
+              },
+              {
+                  "runner": "windows-11-arm",
+                  "os_label": "windows",
+                  "electron_os": "windows",
+                  "electron_platform": "win32",
+                  "arch_label": "arm64",
+                  "electron_arch": "arm64",
+                  "build_installer": False,
+              },
+              {
+                  "runner": "macos-15-intel",
+                  "os_label": "darwin",
+                  "electron_os": "macos",
+                  "electron_platform": "darwin",
+                  "arch_label": "amd64",
+                  "electron_arch": "x64",
+                  "build_installer": False,
+              },
+              {
+                  "runner": "macos-15",
+                  "os_label": "darwin",
+                  "electron_os": "macos",
+                  "electron_platform": "darwin",
+                  "arch_label": "arm64",
+                  "electron_arch": "arm64",
+                  "build_installer": False,
+              },
+              {
+                  "runner": "ubuntu-24.04",
+                  "os_label": "linux",
+                  "electron_os": "linux",
+                  "electron_platform": "linux",
+                  "arch_label": "amd64",
+                  "electron_arch": "x64",
+                  "build_installer": False,
+              },
+              {
+                  "runner": "ubuntu-24.04-arm",
+                  "os_label": "linux",
+                  "electron_os": "linux",
+                  "electron_platform": "linux",
+                  "arch_label": "arm64",
+                  "electron_arch": "arm64",
+                  "build_installer": False,
+              },
+          ]
+
+          sel = os.environ.get("PLATFORMS", "all") if os.environ.get("EVENT_NAME") == "workflow_dispatch" else "all"
+          allowed = {
+              "all": {"windows", "darwin", "linux"},
+              "macos-linux": {"darwin", "linux"},
+              "macos": {"darwin"},
+              "linux": {"linux"},
+              "windows": {"windows"},
+          }.get(sel, {"windows", "darwin", "linux"})
+
+          filtered = [t for t in all_targets if t["os_label"] in allowed]
+          payload = json.dumps({"include": filtered}, separators=(",", ":"))
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"matrix={payload}\n")
+          print("Selected targets:", [f"{t['os_label']}-{t['arch_label']}" for t in filtered])
+          PY
+
   build:
     name: Build ${{ matrix.os_label }}-${{ matrix.arch_label }}
+    needs: prepare
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - runner: windows-latest
-            os_label: windows
-            electron_os: windows
-            electron_platform: win32
-            arch_label: amd64
-            electron_arch: x64
-            build_installer: true
-          - runner: windows-11-arm
-            os_label: windows
-            electron_os: windows
-            electron_platform: win32
-            arch_label: arm64
-            electron_arch: arm64
-            build_installer: false
-          - runner: macos-15-intel
-            os_label: darwin
-            electron_os: macos
-            electron_platform: darwin
-            arch_label: amd64
-            electron_arch: x64
-            build_installer: false
-          - runner: macos-14
-            os_label: darwin
-            electron_os: macos
-            electron_platform: darwin
-            arch_label: arm64
-            electron_arch: arm64
-            build_installer: false
-          - runner: ubuntu-24.04
-            os_label: linux
-            electron_os: linux
-            electron_platform: linux
-            arch_label: amd64
-            electron_arch: x64
-            build_installer: false
-          - runner: ubuntu-24.04-arm
-            os_label: linux
-            electron_os: linux
-            electron_platform: linux
-            arch_label: arm64
-            electron_arch: arm64
-            build_installer: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Resolve build version
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          else
+            VER="${{ inputs.version || '1.0.0' }}"
+          fi
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
 
       - name: Set up Python 3.13
         uses: actions/setup-python@v5
@@ -90,12 +163,18 @@ jobs:
       - name: Build core binary with PyInstaller
         run: pyinstaller --noconfirm --clean packaging/hnfnu-monitor.spec
 
-      - name: Package core dynamic zip
+      - name: Generate macOS app.icns icon
+        if: matrix.os_label == 'darwin'
         shell: bash
         run: |
-          mkdir -p release-artifacts
-          CORE_ZIP="release-artifacts/hnfnu-monitor-${{ matrix.os_label }}-${{ matrix.arch_label }}-dynamic.zip"
-          python -c "import shutil; shutil.make_archive('${CORE_ZIP%.zip}', 'zip', 'dist', 'hnfnu-monitor')"
+          ICONSET_DIR="$(mktemp -d)/app.iconset"
+          mkdir -p "$ICONSET_DIR"
+          for size in 16 32 128 256; do
+            sips -z "$size" "$size" packaging/app.png --out "$ICONSET_DIR/icon_${size}x${size}.png" >/dev/null
+            double=$((size * 2))
+            sips -z "$double" "$double" packaging/app.png --out "$ICONSET_DIR/icon_${size}x${size}@2x.png" >/dev/null
+          done
+          iconutil -c icns "$ICONSET_DIR" -o packaging/app.icns
 
       - name: Install Electron packager
         working-directory: electron
@@ -103,6 +182,7 @@ jobs:
 
       - name: Build Electron desktop app
         working-directory: electron
+        shell: bash
         run: |
           node package-electron.mjs \
             --platform "${{ matrix.electron_platform }}" \
@@ -110,20 +190,47 @@ jobs:
             --backend "../dist/hnfnu-monitor" \
             --out "../dist/electron"
 
-      - name: Package Electron desktop zip
+      - name: Package macOS installers (.dmg, .zip, .tar.gz)
+        if: matrix.os_label == 'darwin'
         shell: bash
         run: |
+          chmod +x packaging/package_macos.sh
+          bash packaging/package_macos.sh \
+            "${{ matrix.arch_label }}" \
+            "${{ steps.meta.outputs.version }}" \
+            "dist/hnfnu-monitor" \
+            "dist/electron" \
+            "release-artifacts"
+
+      - name: Package Linux installers (.deb, .tar.gz)
+        if: matrix.os_label == 'linux'
+        shell: bash
+        run: |
+          chmod +x packaging/package_linux.sh
+          bash packaging/package_linux.sh \
+            "${{ matrix.arch_label }}" \
+            "${{ steps.meta.outputs.version }}" \
+            "dist/hnfnu-monitor" \
+            "dist/electron" \
+            "release-artifacts"
+
+      - name: Package Windows zips
+        if: matrix.os_label == 'windows'
+        shell: bash
+        run: |
+          mkdir -p release-artifacts
+          CORE_ZIP="release-artifacts/hnfnu-monitor-${{ matrix.os_label }}-${{ matrix.arch_label }}-dynamic.zip"
+          python -c "import shutil; shutil.make_archive('${CORE_ZIP%.zip}', 'zip', 'dist', 'hnfnu-monitor')"
           APP_DIR=$(ls -d dist/electron/hnfnu-monitor-electron-* | head -n 1)
           APP_BASE=$(basename "$APP_DIR")
           ELEC_ZIP="release-artifacts/hnfnu-monitor-electron-${{ matrix.electron_os }}-${{ matrix.arch_label }}.zip"
           python -c "import shutil; shutil.make_archive('${ELEC_ZIP%.zip}', 'zip', 'dist/electron', '${APP_BASE}')"
 
       - name: Build Windows Inno Setup installers
-        if: matrix.build_installer
+        if: matrix.os_label == 'windows' && matrix.build_installer
         shell: pwsh
         run: |
-          $ver = "${{ inputs.version || '1.0.0' }}"
-          if ("${{ github.ref_type }}" -eq "tag") { $ver = "${{ github.ref_name }}".TrimStart('v') }
+          $ver = "${{ steps.meta.outputs.version }}"
           choco install innosetup -y --no-progress
           $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
           $outDir = (Resolve-Path "release-artifacts").Path
@@ -149,7 +256,8 @@ jobs:
           path: all-artifacts
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
+      - name: Generate SHA256SUMS.txt (tag push full release)
+        if: startsWith(github.ref, 'refs/tags/v')
         working-directory: all-artifacts
         run: |
           sha256sum * > SHA256SUMS.txt
@@ -167,3 +275,12 @@ jobs:
         with:
           files: all-artifacts/*
           generate_release_notes: true
+
+      - name: Attach assets to existing GitHub Release (workflow_dispatch)
+        if: github.event_name == 'workflow_dispatch' && inputs.upload_to_tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.upload_to_tag }}
+        run: |
+          gh release upload "$TAG" all-artifacts/* -R "${{ github.repository }}" --clobber
+          echo "Uploaded $(ls -1 all-artifacts | wc -l) assets to release $TAG"

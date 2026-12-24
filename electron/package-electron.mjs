@@ -56,7 +56,13 @@ const electronVersion = electronPkg.version;
 const backendStage = path.join(outDir, '_backend_stage', 'backend', 'hnfnu-monitor');
 fs.rmSync(path.join(outDir, '_backend_stage'), { recursive: true, force: true });
 fs.mkdirSync(path.dirname(backendStage), { recursive: true });
-fs.cpSync(backendDir, backendStage, { recursive: true });
+fs.cpSync(backendDir, backendStage, { recursive: true, verbatimSymlinks: true });
+if (platform !== 'win32') {
+  const backendBin = path.join(backendStage, 'hnfnu-monitor');
+  if (fs.existsSync(backendBin)) {
+    fs.chmodSync(backendBin, 0o755);
+  }
+}
 
 const extraResources = [path.join(outDir, '_backend_stage', 'backend')];
 const pngIcon = path.join(projectRoot, 'packaging', 'app.png');
@@ -82,6 +88,7 @@ const appPaths = await packager({
   overwrite: true,
   asar: false,
   icon: iconOption,
+  appBundleId: platform === 'darwin' ? 'edu.hnfnu.monitor' : undefined,
   extraResource: extraResources,
   appVersion: pkg.version,
 });
