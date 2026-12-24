@@ -19,6 +19,7 @@ on:
           - all
           - macos-linux
           - macos
+          - macos-arm64
           - linux
           - windows
       upload_to_tag:
@@ -75,7 +76,7 @@ jobs:
                   "build_installer": False,
               },
               {
-                  "runner": "macos-15",
+                  "runner": "macos-latest",
                   "os_label": "darwin",
                   "electron_os": "macos",
                   "electron_platform": "darwin",
@@ -104,15 +105,17 @@ jobs:
           ]
 
           sel = os.environ.get("PLATFORMS", "all") if os.environ.get("EVENT_NAME") == "workflow_dispatch" else "all"
-          allowed = {
-              "all": {"windows", "darwin", "linux"},
-              "macos-linux": {"darwin", "linux"},
-              "macos": {"darwin"},
-              "linux": {"linux"},
-              "windows": {"windows"},
-          }.get(sel, {"windows", "darwin", "linux"})
-
-          filtered = [t for t in all_targets if t["os_label"] in allowed]
+          if sel == "macos-arm64":
+              filtered = [t for t in all_targets if t["os_label"] == "darwin" and t["arch_label"] == "arm64"]
+          else:
+              allowed = {
+                  "all": {"windows", "darwin", "linux"},
+                  "macos-linux": {"darwin", "linux"},
+                  "macos": {"darwin"},
+                  "linux": {"linux"},
+                  "windows": {"windows"},
+              }.get(sel, {"windows", "darwin", "linux"})
+              filtered = [t for t in all_targets if t["os_label"] in allowed]
           payload = json.dumps({"include": filtered}, separators=(",", ":"))
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
               fh.write(f"matrix={payload}\n")
@@ -248,6 +251,7 @@ jobs:
   release:
     name: Publish GitHub Release & SHA256SUMS
     needs: build
+    if: always() && (needs.build.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.upload_to_tag != ''))
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
