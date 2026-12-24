@@ -1,0 +1,6 @@
+aiohttp>=3.10
+httpx>=0.27
+beautifulsoup4>=4.12
+browser-cookie3>=0.20
+certifi>=2024.8.30
+winotify>=1.1; platform_system == "Windows"

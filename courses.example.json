@@ -1,0 +1,57 @@
+{
+  "poll_interval_seconds": 1,
+  "fast_poll_interval_seconds": 1,
+  "fast_poll_windows": [],
+  "history_retention_days": 30,
+  "notifications": {
+    "desktop": true,
+    "webhook": false
+  },
+  "course_list_url": "",
+  "course_count_url": "",
+  "selection_url": "",
+  "request_interval_seconds": 1.5,
+  "queue_mode": false,
+  "submission_attempts": 1,
+  "submission_interval_seconds": 3.0,
+  "courses": [
+    {
+      "course_serial": "TSTY1011.83",
+      "note": "Replace with your target teaching-class serial number.",
+      "enabled": true,
+      "priority": 1,
+      "auto_click": false
+    }
+  ],
+  "scheduled_preflight_seconds": 60,
+  "max_successful_selections": 2,
+  "submission_max_attempts": 3,
+  "submission_retry_backoff_seconds": [
+    0.25,
+    0.6,
+    1.2
+  ],
+  "submission_retry_on_transport_error": true,
+  "submission_retry_on_5xx": true,
+  "submission_retry_on_unparsed_response": 1,
+  "idempotency_verified": false,
+  "optimistic_dual_shot": false,
+  "burst_enabled": false,
+  "monitor_request_interval_seconds": 1.5,
+  "verification_delays": [
+    0,
+    0.3,
+    0.8
+  ],
+  "verification_deadline_seconds": 2.5,
+  "reverify_after_seconds": [
+    30,
+    120,
+    300
+  ],
+  "quota_policy": "conservative",
+  "unverified_reconcile_delay_seconds": 12,
+  "reconcile_interval_seconds": 10,
+  "unverified_max_reconcile_attempts": 6,
+  "preflight_max_attempts": 3
+}

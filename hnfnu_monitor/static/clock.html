@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>服务端时钟校准 · EAMS 选课监控</title>
+  <link rel="stylesheet" href="/clock.css?v=20261224-1">
+</head>
+<body>
+<main class="shell">
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">⏱</div>
+      <div>
+        <span class="eyebrow">HNFNU · EAMS · CLOCK SYNC</span>
+        <h1>服务端时钟校准</h1>
+        <span class="subtle connection" id="connection">正在连接本地服务</span>
+      </div>
+    </div>
+    <div class="toolbar" aria-label="时钟校准导航与操作">
+      <a class="btn" href="/">← 返回监控台</a>
+      <button id="btn-quick" data-endpoint="/api/clock/calibrate" type="button">单次快测</button>
+      <button id="btn-calibrate" class="primary" data-endpoint="/api/clock/calibrate" type="button">高精度校准（8次）</button>
+      <button id="btn-clear" class="danger" type="button">清空样本</button>
+    </div>
+  </header>
+
+  <div id="notice" class="notice" role="status">正在读取当前时钟校准状态...</div>
+
+  <section class="clocks" aria-label="实时双时钟对比">
+    <div class="clock-card server">
+      <div class="clock-head">
+        <span class="subtle">EAMS 服务端估计时间</span>
+        <span class="clock-tag" id="server-tag">未校准</span>
+      </div>
+      <div class="clock-time" id="server-clock"><span id="server-clock-hms">--:--:--</span><span id="server-clock-ms" class="clock-ms">.---</span></div>
+      <div class="clock-meta">
+        <span id="server-date" class="subtle">----/--/--</span>
+        <span id="offset-badge" class="offset-badge">偏差 0.0 ms</span>
+      </div>
+    </div>
+
+    <div class="clock-card">
+      <div class="clock-head">
+        <span class="subtle">本机系统时间</span>
+        <span class="clock-tag" id="local-tz">本地时区</span>
+      </div>
+      <div class="clock-time" id="local-clock"><span id="local-clock-hms">--:--:--</span><span id="local-clock-ms" class="clock-ms">.---</span></div>
+      <div class="clock-meta">
+        <span id="local-date" class="subtle">----/--/--</span>
+        <span id="updated-at" class="subtle">上次校准：尚未执行</span>
+      </div>
+    </div>
+  </section>
+
+  <section class="metrics" aria-label="校准核心指标">
+    <div class="metric">
+      <span class="subtle">时钟偏差（服务端 − 本机）</span>
+      <strong id="m-offset">-</strong>
+      <span class="sub" id="m-offset-desc">正值表示服务端快于本机</span>
+    </div>
+    <div class="metric">
+      <span class="subtle">估算精度（置信半径）</span>
+      <strong id="m-uncertainty">-</strong>
+      <span class="sub" id="m-algo">等待采样</span>
+    </div>
+    <div class="metric">
+      <span class="subtle">网络往返耗时 RTT</span>
+      <strong id="m-rtt">-</strong>
+      <span class="sub" id="m-rtt-range">最小 / 最大：-</span>
+    </div>
+    <div class="metric">
+      <span class="subtle">定时抢课校准状态</span>
+      <strong id="m-enabled">未启用</strong>
+      <span class="sub" id="m-lead">提前触发量：0 ms</span>
+    </div>
+  </section>
+
+  <section class="controls" aria-label="探测参数设置">
+    <label class="field">
+      <span class="field-label">探测目标（仅限本校 EAMS 域名）</span>
+      <select id="probe-target"></select>
+    </label>
+    <label class="field">
+      <span class="field-label">采样次数（1–15）</span>
+      <input id="probe-samples" type="number" min="1" max="15" step="1" value="8">
+    </label>
+    <label class="field">
+      <span class="field-label">采样间隔（ms，错峰捕捉秒跳变）</span>
+      <input id="probe-spacing" type="number" min="100" max="2000" step="10" value="220">
+    </label>
+    <button id="btn-run-custom" class="primary" type="button">按参数执行校准</button>
+  </section>
+
+  <div class="split">
+    <div class="stack">
+      <section class="section">
+        <div class="section-head">
+          <div class="section-title"><h2>偏移收敛区间图</h2></div>
+          <span class="subtle" id="chart-summary">尚未采集样本</span>
+        </div>
+        <div class="chart-wrap">
+          <div class="chart-legend">
+            <span class="legend-item"><span class="swatch swatch-valid"></span>单次有效偏移区间 [下界, 上界]</span>
+            <span class="legend-item"><span class="swatch swatch-drop"></span>高延迟剔除样本</span>
+            <span class="legend-item"><span class="swatch swatch-inter"></span>收敛交集区间</span>
+            <span class="legend-item"><span class="swatch swatch-est"></span>最终估计偏差</span>
+          </div>
+          <div class="chart-box" id="interval-chart">
+            <div class="empty">点击上方「高精度校准（8次）」后，此处将可视化展示各次 HTTP Date 采样区间如何收敛。</div>
+          </div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="section-head">
+          <div class="section-title"><h2>采样明细</h2></div>
+          <span class="subtle" id="sample-summary">0 条记录</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>方法 / 状态</th>
+                <th>服务器 Date 响应头</th>
+                <th>RTT</th>
+                <th>有效偏差区间 (ms)</th>
+                <th>中点估算</th>
+                <th>状态</th>
+              </tr>
+            </thead>
+            <tbody id="samples-body">
+              <tr><td colspan="7" class="empty">暂无采样数据</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+    </div>
+
+    <aside class="stack">
+      <section class="section">
+        <div class="section-head">
+          <div class="section-title"><h2>应用到定时抢课</h2></div>
+          <span class="subtle" id="config-sync-hint">写入 courses.json</span>
+        </div>
+        <div class="panel-body">
+          <label class="switch-row">
+            <input id="cfg-enabled" type="checkbox">
+            <span>
+              <strong>启用服务端时钟校准</strong><br>
+              <span class="subtle">定时蹲课倒计时将自动补偿 EAMS 与本机之间的时钟偏差，避免抢早被拒或抢晚落空。</span>
+            </span>
+          </label>
+
+          <div class="field mb-14">
+            <span class="field-label">提前触发补偿（scheduled_lead_ms，单位毫秒，0–5000）</span>
+            <div class="inline-row">
+              <input id="cfg-lead" type="number" min="0" max="5000" step="1" value="0">
+              <button id="btn-apply-rec" type="button">填入推荐值</button>
+            </div>
+            <span class="subtle" id="rec-hint">完成校准后将自动按 RTT/2 计算单程网络耗时推荐值</span>
+          </div>
+
+          <div class="actions actions-end">
+            <button id="btn-save-settings" class="primary" type="button">保存校准设置</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="section">
+        <div class="section-head">
+          <div class="section-title"><h2>整点触发模拟预览</h2></div>
+          <span class="subtle" id="sim-source">试算模式</span>
+        </div>
+        <div class="panel-body">
+          <label class="field">
+            <span class="field-label">目标开抢时间（本地时区输入，默认读取已设定的定时蹲课）</span>
+            <input id="sim-target" type="datetime-local" step="1">
+          </label>
+          <div class="sim-box">
+            <div class="sim-row">
+              <span class="subtle">按 EAMS 服务端时间倒计时</span>
+              <span class="sim-countdown" id="sim-countdown">--:--.-</span>
+            </div>
+            <div class="sim-row">
+              <span class="subtle">实际本机触发时刻</span>
+              <strong id="sim-fire-at">-</strong>
+            </div>
+            <div class="sim-row">
+              <span class="subtle">相对未校准本机时间修正</span>
+              <strong id="sim-delta">0.0 ms</strong>
+            </div>
+            <div class="sim-row">
+              <span class="subtle">生效公式</span>
+              <span class="subtle" id="sim-formula">目标时间 − 偏差 − 提前量</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <details>
+        <summary>校准原理与使用建议</summary>
+        <div class="guide">
+          <p><strong>1. 为什么 HTTP Date 头可以精确到百毫秒内？</strong><br>
+          HTTP <code>Date</code> 响应头只精确到整秒（向下截断）。若在 <code>[t_start, t_end]</code> 收到整数秒 <code>D</code>，则真实偏差 <code>Δ = T_server − T_local</code> 必然落在区间 <code>[D − t_end, D + 1 − t_start]</code> 内。以 <code>220ms</code> 错峰采样 8 次必然跨越整秒跳变，对全部区间求交集即可将 1 秒误差收敛到约 <code>±(RTT/2 + 几十毫秒)</code>。</p>
+          <p><strong>2. 免登录即可校准：</strong><br>
+          选择「EAMS 首页」时无需先登录或同步 Cookie，直接向教务服务器发送轻量 <code>HEAD</code> 请求（若不支持自动降级为 <code>GET</code>，不跟随重定向）。</p>
+          <p><strong>3. 提前量（<code>scheduled_lead_ms</code>）怎么填？</strong><br>
+          建议取实测单程耗时 <code>RTT / 2</code> 左右，让首笔请求刚好在服务端整点跨秒瞬间抵达；不建议设得过大，以免抢早触发“尚未开始”。</p>
+        </div>
+      </details>
+    </aside>
+  </div>
+</main>
+
+<script src="/clock.js?v=20261224-1" defer></script>
+</body>
+</html>

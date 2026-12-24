@@ -1,0 +1,974 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>hnfnu-monitor · EAMS 选课工作台</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23156c54'/%3E%3Cpath d='M8 16l5 5 11-11' fill='none' stroke='white' stroke-width='3'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/workbench.css?v=20261224-1">
+</head>
+<body>
+  <!-- Sticky Top Header Bar -->
+  <header class="app-header">
+    <div class="header-left">
+      <button id="mobile-menu-btn" class="btn icon-btn mobile-menu-btn" type="button" aria-label="打开导航菜单">
+        <svg class="nav-icon" viewBox="0 0 24 24"><path d="M4 6h16M4 12h16M4 18h16"/></svg>
+      </button>
+      <div class="brand-group">
+        <div class="brand-badge" aria-hidden="true">eams</div>
+        <div class="brand-meta">
+          <span class="brand-name">hnfnu-monitor</span>
+          <span class="brand-version">HNFNU Direct HTTP · Web 工作台</span>
+        </div>
+      </div>
+      <span id="connection" class="status-chip">正在连接</span>
+    </div>
+
+    <div class="header-right">
+      <button id="header-session-pill" class="header-session-pill" type="button" title="前往会话连接页">
+        <span id="header-session-dot" class="dot warn"></span>
+        <span id="header-session-text">未连接 EAMS</span>
+      </button>
+      <button id="header-refresh" class="btn btn-primary icon-btn" type="button" title="刷新全部状态与监控指标" aria-label="刷新">
+        <svg class="nav-icon" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+      </button>
+      <button id="theme-toggle" class="btn icon-btn" type="button" title="切换浅色 / 深色主题" aria-label="切换主题">
+        <svg id="theme-icon" class="nav-icon" viewBox="0 0 24 24"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+      </button>
+      <button id="header-open-eams" class="btn icon-btn" type="button" title="打开 EAMS 登录窗口" aria-label="打开 EAMS">
+        <svg class="nav-icon" viewBox="0 0 24 24"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <!-- Conditional Top Alert / Session Warning Banner -->
+  <div id="top-banner" class="top-banner" hidden>
+    <div class="banner-text">
+      <span id="banner-title" class="banner-title">当前 EAMS 会话未连接，请前往会话页完成登录并连接</span>
+      <span id="banner-detail" class="banner-detail">未检测到有效 HTTP 会话，轮询与选课功能待连接后可用</span>
+    </div>
+    <div class="banner-actions">
+      <button id="banner-primary" class="banner-link" type="button">前往会话页连接</button>
+      <button id="banner-secondary" class="btn btn-sm" type="button">同步登录状态</button>
+    </div>
+  </div>
+
+  <!-- Critical Alert Banner (when pending critical_alerts exist) -->
+  <div id="alert-box" class="top-banner critical" hidden>
+    <div class="banner-text">
+      <span class="banner-title">需要人工关注</span>
+      <span id="alert-text" class="banner-detail"></span>
+    </div>
+    <div class="banner-actions">
+      <button id="ack-alerts" class="btn btn-danger btn-sm" type="button">我已处理 / 确认提醒</button>
+    </div>
+  </div>
+
+  <div id="sidebar-backdrop" class="sidebar-backdrop"></div>
+
+  <!-- Main Shell: Left Navigation Sidebar + Right Workspace -->
+  <div class="app-body">
+    <aside id="sidebar" class="sidebar" aria-label="主导航">
+      <button id="sidebar-toggle" class="sidebar-toggle" type="button" aria-label="折叠或展开导航栏">
+        <svg class="nav-icon" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg>
+        <span>导航</span>
+      </button>
+
+      <nav class="nav-list">
+        <button class="nav-item active" data-view="overview" type="button">
+          <svg class="nav-icon" viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5"/><path d="M5 9.5V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5"/></svg>
+          <span class="nav-label">总览</span>
+        </button>
+        <button class="nav-item" data-view="session" type="button">
+          <svg class="nav-icon" viewBox="0 0 24 24"><circle cx="9" cy="8" r="3.5"/><path d="M2.5 19.5a6.5 6.5 0 0 1 13 0"/><path d="M16 11h6m-3-3v6"/></svg>
+          <span class="nav-label">会话</span>
+        </button>
+        <button id="nav-eams-embed" class="nav-item" data-view="eams" type="button" hidden>
+          <svg class="nav-icon" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 9h18"/><path d="M8 14h8"/></svg>
+          <span class="nav-label">教务内嵌</span>
+          <span id="nav-eams-badge" class="nav-badge" hidden>✓</span>
+        </button>
+        <button class="nav-item" data-view="catalog" type="button">
+          <svg class="nav-icon" viewBox="0 0 24 24"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="M7 9h10M7 13h6"/></svg>
+          <span class="nav-label">课程</span>
+          <span id="nav-catalog-badge" class="nav-badge" hidden>0</span>
+        </button>
+        <button class="nav-item" data-view="monitor" type="button">
+          <svg class="nav-icon" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8 12h8M8 8h5M8 16h6"/></svg>
+          <span class="nav-label">监控</span>
+          <span id="nav-target-badge" class="nav-badge">0</span>
+        </button>
+        <button class="nav-item" data-view="schedule" type="button">
+          <svg class="nav-icon" viewBox="0 0 24 24"><path d="M4 7h16M4 12h10M4 17h12"/><circle cx="18" cy="15" r="3"/></svg>
+          <span class="nav-label">任务</span>
+        </button>
+        <button class="nav-item" data-view="history" type="button">
+          <svg class="nav-icon" viewBox="0 0 24 24"><path d="M18 8a6 6 0 1 0-12 0c0 7-3 8-3 8h18s-3-1-3-8"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
+          <span class="nav-label">通知</span>
+          <span id="nav-alert-badge" class="nav-badge alert" hidden>0</span>
+        </button>
+        <button class="nav-item" data-view="clock" type="button">
+          <svg class="nav-icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>
+          <span class="nav-label">时间</span>
+        </button>
+        <button class="nav-item" data-view="settings" type="button">
+          <svg class="nav-icon" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.85 1 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+          <span class="nav-label">设置</span>
+        </button>
+      </nav>
+    </aside>
+
+    <main class="workspace">
+      <div class="workspace-inner">
+        <!-- Global Action Notice Toast -->
+        <div id="notice" class="toast-bar" role="status" hidden>
+          <span id="notice-text" class="toast-bar-text">正在读取状态...</span>
+          <button id="notice-close" class="btn btn-ghost btn-sm" type="button" aria-label="关闭提示">×</button>
+        </div>
+
+        <!-- ==================== VIEW 1: 总览 (OVERVIEW) ==================== -->
+        <section id="view-overview" class="view-section">
+          <div class="page-head">
+            <div>
+              <h1 class="page-title">总览</h1>
+              <p class="page-subtitle">Web 工作台，用于管理 EAMS 会话、监控计划、选课任务、通知、时间校准和策略设置。</p>
+            </div>
+            <div class="page-actions">
+              <button id="overview-refresh" class="btn" type="button">
+                <svg class="nav-icon icon-sm" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+                刷新
+              </button>
+            </div>
+          </div>
+
+          <div class="sub-header">
+            <div>
+              <h2 class="sub-header-title">部署实例监控</h2>
+              <div id="host-spec" class="sub-header-meta">正在读取主机环境...</div>
+            </div>
+            <div class="page-actions">
+              <span class="live-tag">实时</span>
+              <button id="metrics-refresh" class="btn icon-btn-sm" type="button" title="刷新系统采样" aria-label="刷新系统采样">
+                <svg class="nav-icon icon-sm" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+              </button>
+            </div>
+          </div>
+
+          <!-- 4 KPI Cards (CPU Gauge, Memory Gauge, EAMS Requests, EAMS Data Volume) -->
+          <div class="kpi-grid-4">
+            <div class="kpi-card">
+              <div class="kpi-card-top">
+                <span class="kpi-label">整机 CPU</span>
+                <svg class="kpi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 1v3m6-3v3M9 20v3m6-3v3M20 9h3m-3 6h3M1 9h3m-3 6h3"/></svg>
+              </div>
+              <div class="gauge-wrap">
+                <svg class="gauge-svg" viewBox="0 0 108 108" aria-label="整机 CPU 使用率">
+                  <circle class="gauge-track" cx="54" cy="54" r="44"/>
+                  <circle id="gauge-cpu-bar" class="gauge-bar" cx="54" cy="54" r="44" stroke-dasharray="276.46" stroke-dashoffset="276.46"/>
+                  <text id="gauge-cpu-val" class="gauge-value" x="54" y="53" text-anchor="middle">0.0%</text>
+                  <text class="gauge-sub" x="54" y="69" text-anchor="middle">整机使用率</text>
+                </svg>
+              </div>
+              <div id="kpi-proc-cpu" class="kpi-foot">程序 CPU (整机占比)：<strong>0.0%</strong></div>
+            </div>
+
+            <div class="kpi-card">
+              <div class="kpi-card-top">
+                <span class="kpi-label">整机内存</span>
+                <svg class="kpi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 10v4m4-4v4m4-4v4m4-4v4"/></svg>
+              </div>
+              <div class="gauge-wrap">
+                <svg class="gauge-svg" viewBox="0 0 108 108" aria-label="整机内存使用率">
+                  <circle class="gauge-track" cx="54" cy="54" r="44"/>
+                  <circle id="gauge-mem-bar" class="gauge-bar" cx="54" cy="54" r="44" stroke-dasharray="276.46" stroke-dashoffset="276.46"/>
+                  <text id="gauge-mem-val" class="gauge-value" x="54" y="53" text-anchor="middle">0.0%</text>
+                  <text id="gauge-mem-used" class="gauge-sub" x="54" y="69" text-anchor="middle">0.0 GiB</text>
+                </svg>
+              </div>
+              <div class="kpi-foot">
+                <div id="kpi-proc-mem">程序常驻内存 <strong>0.0 MiB</strong></div>
+                <div id="kpi-mem-detail">共 - · 可用 -</div>
+              </div>
+            </div>
+
+            <div class="kpi-card">
+              <div class="kpi-card-top">
+                <span class="kpi-label">EAMS 累计请求</span>
+                <svg class="kpi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M8 12h2l2-4 2 8 2-4h2"/></svg>
+              </div>
+              <div class="kpi-big-body">
+                <div id="kpi-req-total" class="kpi-big-value">0</div>
+                <div id="kpi-req-rate" class="kpi-big-sub">0.0 次/s</div>
+              </div>
+              <div id="kpi-req-foot" class="kpi-foot text-left">最近 1 分钟 0 次 · 限流 0 次</div>
+            </div>
+
+            <div class="kpi-card">
+              <div class="kpi-card-top">
+                <span class="kpi-label">EAMS 累计数据量</span>
+                <svg class="kpi-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
+              </div>
+              <div class="kpi-big-body">
+                <div id="kpi-bytes-total" class="kpi-big-value">0 B</div>
+                <div id="kpi-bytes-split" class="kpi-big-sub">↑ 0 B · ↓ 0 B</div>
+              </div>
+              <div id="kpi-bytes-foot" class="kpi-foot text-left">当前速率 0 B/s</div>
+            </div>
+          </div>
+
+          <!-- 2 Trend Chart Cards -->
+          <div class="charts-grid-2">
+            <div class="chart-card">
+              <div class="chart-card-head">
+                <h3 class="chart-card-title">资源趋势</h3>
+                <div class="segmented" role="tablist" aria-label="资源趋势维度">
+                  <button id="tab-res-cpu" class="seg-btn active" data-res-mode="cpu" type="button">CPU</button>
+                  <button id="tab-res-mem" class="seg-btn" data-res-mode="mem" type="button">内存</button>
+                </div>
+              </div>
+              <div class="chart-legend-row">
+                <div id="res-chart-legend" class="chart-legend-items">
+                  <span class="legend-swatch"><span class="legend-line"></span>整机 CPU</span>
+                  <span class="legend-swatch"><span class="legend-line dashed"></span>程序 CPU (整机占比)</span>
+                </div>
+                <span id="res-chart-unit">%</span>
+              </div>
+              <div id="chart-resource" class="chart-canvas"></div>
+            </div>
+
+            <div class="chart-card">
+              <div class="chart-card-head">
+                <h3 class="chart-card-title">EAMS 访问趋势</h3>
+                <div class="segmented" role="tablist" aria-label="访问趋势维度">
+                  <button id="tab-net-req" class="seg-btn active" data-net-mode="req" type="button">请求</button>
+                  <button id="tab-net-bytes" class="seg-btn" data-net-mode="bytes" type="button">数据量</button>
+                </div>
+              </div>
+              <div class="chart-legend-row">
+                <div id="net-chart-legend" class="chart-legend-items">
+                  <span class="legend-swatch"><span class="legend-line"></span>请求速率</span>
+                </div>
+                <span id="net-chart-unit">次/s</span>
+              </div>
+              <div id="chart-traffic" class="chart-canvas"></div>
+            </div>
+          </div>
+
+          <!-- Telemetry Footer Row -->
+          <div class="telemetry-footer">
+            <span id="metrics-origin">累计起点 - · 每 2 秒采样</span>
+            <div class="segmented" role="tablist" aria-label="采样时间窗口">
+              <button id="win-15m" class="seg-btn active" data-window="15" type="button">15 分钟</button>
+              <button id="win-60m" class="seg-btn" data-window="60" type="button">1 小时</button>
+            </div>
+          </div>
+
+          <!-- 4 Domain Summary Cards -->
+          <div class="summary-grid-4">
+            <div class="summary-card" data-jump="session">
+              <div class="summary-card-label">HTTP 会话</div>
+              <div id="browser-state" class="summary-card-value">未启动</div>
+              <div id="browser-sub" class="summary-card-sub">点击前往会话连接</div>
+            </div>
+            <div class="summary-card" data-jump="monitor">
+              <div class="summary-card-label">监控目标</div>
+              <div id="target-count" class="summary-card-value">0</div>
+              <div id="monitor-state" class="summary-card-sub">已停止</div>
+            </div>
+            <div class="summary-card" data-jump="schedule">
+              <div class="summary-card-label">定时计划</div>
+              <div id="schedule-count" class="summary-card-value">0</div>
+              <div id="schedule-sub" class="summary-card-sub">未设置定时蹲课</div>
+            </div>
+            <div class="summary-card" data-jump="monitor">
+              <div class="summary-card-label">选课额度</div>
+              <div id="quota-summary" class="summary-card-value">空闲</div>
+              <div id="quota-sub" class="summary-card-sub">已成功 0 · 待核实 0</div>
+            </div>
+          </div>
+
+          <!-- Bottom 2-Column Row: 运行状态 + 常用操作 -->
+          <div class="bottom-grid-2">
+            <div class="card">
+              <div class="card-head">
+                <h3 class="card-title">运行状态</h3>
+                <span id="overview-mode-pill" class="pill UNKNOWN">已停止</span>
+              </div>
+              <div class="card-body">
+                <div class="kv-list">
+                  <div class="kv-row"><span class="kv-key">启动时间</span><span id="status-started-at" class="kv-val">-</span></div>
+                  <div class="kv-row"><span class="kv-key">上次检查</span><span id="checked-at" class="kv-val">-</span></div>
+                  <div class="kv-row"><span class="kv-key">下次检查 / 倒计时</span><span id="next-check" class="kv-val">-</span></div>
+                  <div class="kv-row"><span class="kv-key">有效检查间隔</span><span id="status-interval" class="kv-val">-</span></div>
+                  <div class="kv-row"><span class="kv-key">服务端时钟偏差</span><span id="status-clock-offset" class="kv-val">未校准</span></div>
+                  <div class="kv-row"><span class="kv-key">请求预算与限流</span><span id="status-budget" class="kv-val">-</span></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <h3 class="card-title">常用操作</h3>
+                <span class="subtle">快速导航与控制</span>
+              </div>
+              <div class="card-body">
+                <div class="quick-links">
+                  <button class="quick-link-row" data-jump="session" type="button">
+                    <span>会话与登录连接<span class="quick-link-desc">Edge 登录与 HTTP 接入</span></span>
+                    <span>→</span>
+                  </button>
+                  <button class="quick-link-row" data-jump="catalog" type="button">
+                    <span>课程目录与选班<span class="quick-link-desc">搜索教学班并加入监控</span></span>
+                    <span>→</span>
+                  </button>
+                  <button class="quick-link-row" data-jump="monitor" type="button">
+                    <span>监控目标与选课操作<span class="quick-link-desc">核实、重试与额度释放</span></span>
+                    <span>→</span>
+                  </button>
+                  <button class="quick-link-row" data-jump="clock" type="button">
+                    <span>服务端时钟校准<span class="quick-link-desc">HTTP Date 区间收敛与整点模拟</span></span>
+                    <span>→</span>
+                  </button>
+                </div>
+                <div class="quick-controls">
+                  <button id="ov-open-eams" class="btn btn-sm" type="button">打开 EAMS</button>
+                  <button id="ov-check" class="btn btn-sm" type="button">立即检查</button>
+                  <button id="ov-start-monitor" class="btn btn-sm" type="button">开始监控</button>
+                  <button id="ov-start-snatch" class="btn btn-primary btn-sm" type="button">开始蹲课</button>
+                  <button id="ov-stop-monitor" class="btn btn-danger btn-sm" type="button">停止运行</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== VIEW 2: 会话 (SESSION) ==================== -->
+        <section id="view-session" class="view-section" hidden>
+          <div class="page-head">
+            <div>
+              <h1 class="page-title">会话</h1>
+              <p class="page-subtitle">通过专用 Edge 配置文件登录 EAMS 并建立直连 HTTP 会话，Cookie 仅保留在内存中。</p>
+            </div>
+          </div>
+
+          <div class="card mb-16">
+            <div class="card-head">
+              <div class="login-card-title-row">
+                <h3 class="card-title">网页内直接登录 EAMS（免开外部浏览器）</h3>
+                <div class="segmented" role="tablist" aria-label="登录方式切换">
+                  <button class="seg-btn active" data-login-tab="password" type="button">账号密码</button>
+                  <button class="seg-btn" data-login-tab="wechat" type="button">微信扫码</button>
+                  <button class="seg-btn" data-login-tab="app" type="button">第一师范 APP 扫码</button>
+                </div>
+              </div>
+              <span id="direct-login-badge" class="pill UNKNOWN">未获取登录页</span>
+            </div>
+            <div class="card-body">
+              <div id="login-panel-password">
+                <div class="direct-login-grid">
+                  <label class="field">
+                    <span class="field-label">学号</span>
+                    <input id="direct-username" type="text" autocomplete="username" placeholder="请输入教务系统学号">
+                  </label>
+                  <label class="field">
+                    <span class="field-label">密码（仅内存提交，绝不落盘）</span>
+                    <input id="direct-password" type="password" autocomplete="current-password" placeholder="请输入教务系统密码">
+                  </label>
+                  <div id="direct-captcha-wrap" class="field" hidden>
+                    <span class="field-label">图形验证码（点击图片可刷新）</span>
+                    <div class="captcha-inline">
+                      <input id="direct-captcha" type="text" autocomplete="off" placeholder="输入验证码">
+                      <button id="direct-captcha-refresh" class="captcha-img-btn" type="button" title="点击刷新验证码">
+                        <img id="direct-captcha-img" class="captcha-img" alt="登录验证码">
+                      </button>
+                    </div>
+                  </div>
+                </div>
+                <div class="direct-login-footer">
+                  <span id="direct-login-hint" class="subtle">点击「登录并自动连接」将直接完成登录、自动识别开放选课轮次并加载课程表，无需打开外部浏览器。</span>
+                  <div class="page-actions">
+                    <button id="direct-login-init" class="btn" type="button">检测登录页 / 验证码</button>
+                    <button id="direct-login-submit" class="btn btn-primary" type="button">登录并自动连接</button>
+                  </div>
+                </div>
+              </div>
+
+              <div id="login-panel-qr" class="qr-login-panel" hidden>
+                <div class="qr-stage">
+                  <div id="qr-img-placeholder" class="qr-placeholder">点击右侧按钮获取扫码登录二维码</div>
+                  <img id="qr-login-img" class="qr-code-img" alt="扫码登录二维码" hidden>
+                </div>
+                <div class="qr-side">
+                  <div class="qr-head-row">
+                    <strong id="qr-provider-title">微信扫码登录</strong>
+                    <span id="qr-status-pill" class="pill UNKNOWN">待获取</span>
+                  </div>
+                  <p id="qr-status-text" class="subtle qr-desc">点击下方按钮拉取官方登录二维码；使用手机扫码并确认后，工作台将自动接管 EAMS 会话并加载课程表。</p>
+                  <div class="page-actions">
+                    <button id="qr-start-btn" class="btn btn-primary" type="button">获取 / 刷新二维码</button>
+                    <button id="qr-cancel-btn" class="btn" type="button" disabled>取消扫码</button>
+                    <button id="qr-embedded-btn" class="btn btn-accent-soft" type="button" hidden>在内置教务页扫码</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card session-quick-bar">
+            <div class="session-quick-meta">
+              <div id="session-quick-title" class="session-quick-title">备用方式：浏览器登录与状态同步</div>
+              <div id="session-quick-desc" class="session-quick-desc">桌面版将直接切入内置「教务内嵌」页登录；纯浏览器版可打开专用 Edge 后同步 Cookie。</div>
+            </div>
+            <div class="session-quick-actions">
+              <button id="start-browser" class="btn btn-primary session-action-btn" type="button">
+                <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></svg>
+                <span id="start-browser-label">打开 EAMS</span>
+              </button>
+              <button id="capture-page" class="btn btn-accent-soft session-action-btn" type="button">
+                <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+                <span>同步登录状态</span>
+              </button>
+            </div>
+          </div>
+
+          <div class="grid-split">
+            <div class="card">
+              <div class="card-head">
+                <h3 class="card-title">EAMS HTTP 连接配置</h3>
+                <span class="subtle">仅限本校教务域名</span>
+              </div>
+              <div class="card-body">
+                <div class="form-grid">
+                  <label class="field">
+                    <span class="field-label">课程列表地址（course_list_url）</span>
+                    <input id="eams-url" type="url" autocomplete="off" placeholder="https://jwgl.hnfnu.edu.cn:9080/eams/stdElectCourse!data.action?profileId=...">
+                  </label>
+                  <label class="field">
+                    <span class="field-label">人数查询地址（course_count_url，可选）</span>
+                    <input id="eams-count-url" type="url" autocomplete="off" placeholder="https://jwgl.hnfnu.edu.cn:9080/eams/stdElectCourse!queryStdCount.action?...">
+                  </label>
+                  <label class="field">
+                    <span class="field-label">Cookie（仅保存在进程内存，留空则自动同步 Edge）</span>
+                    <input id="eams-cookie" type="password" autocomplete="off" placeholder="可留空并同步 Edge 登录态，或粘贴 Cookie 请求头">
+                  </label>
+                  <label id="discover-profile-wrap" class="field" hidden>
+                    <span class="field-label">已发现选课轮次（切换自动填入对应地址）</span>
+                    <select id="discover-profile"></select>
+                  </label>
+                  <div class="page-actions actions-end">
+                    <button id="discover-http" class="btn" type="button">自动识别轮次 URL</button>
+                    <button id="connect-http" class="btn btn-primary" type="button">连接会话</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="stack">
+              <div class="card">
+                <div class="card-head">
+                  <h3 class="card-title">当前会话状态</h3>
+                  <span id="session-status-pill" class="pill UNKNOWN">未连接</span>
+                </div>
+                <div class="card-body">
+                  <div class="kv-list">
+                    <div class="kv-row"><span class="kv-key">浏览器状态</span><span id="sess-browser" class="kv-val">未启动</span></div>
+                    <div class="kv-row"><span class="kv-key">HTTP 会话</span><span id="sess-ready" class="kv-val">未就绪</span></div>
+                    <div class="kv-row"><span class="kv-key">Cookie 来源</span><span id="sess-source" class="kv-val">-</span></div>
+                    <div class="kv-row"><span class="kv-key">定时预检状态</span><span id="sess-preflight" class="kv-val">未执行</span></div>
+                    <div class="kv-row"><span class="kv-key">预检说明</span><span id="sess-preflight-detail" class="kv-val">-</span></div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="card-head"><h3 class="card-title">连接步骤</h3></div>
+                <div class="card-body subtle steps-list">
+                  <div>1. 点击上方「打开 EAMS」，在弹出的 Edge 中完成登录并进入当前选课界面，随后可点击「同步登录状态」。</div>
+                  <div>2. 在 Edge 开发者工具 Network 面板复制包含课程表的 <code>data.action</code> 地址（以及可选的 <code>queryStdCount.action</code>）。</div>
+                  <div>3. 粘贴到左侧表单并点击「连接会话」，系统会自动同步 Cookie 并加载教学班目录。</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== VIEW 2B: 教务内嵌 (EMBEDDED EAMS - ELECTRON) ==================== -->
+        <section id="view-eams" class="view-section" hidden>
+          <div class="page-head">
+            <div>
+              <h1 class="page-title">教务内嵌浏览</h1>
+              <p class="page-subtitle">在当前窗口内直接登录 EAMS 或完成人工验证；进入选课页后自动捕获接口地址，无需切换外部浏览器。</p>
+            </div>
+            <div class="page-actions">
+              <button id="eams-embed-back" class="btn btn-sm" type="button">← 返回</button>
+              <button id="eams-embed-reload" class="btn btn-sm" type="button">刷新</button>
+              <button id="eams-embed-home" class="btn btn-sm" type="button">教务首页</button>
+              <button id="eams-embed-sync" class="btn btn-primary" type="button">一键同步会话与课程表</button>
+            </div>
+          </div>
+
+          <div class="info-strip mb-12">
+            <span id="eams-embed-url" class="subtle">等待加载教务系统页面...</span>
+            <span id="eams-embed-capture" class="pill UNKNOWN">未捕获选课接口</span>
+          </div>
+
+          <div id="eams-embed-stage" class="eams-embed-stage">
+            <div class="empty-state">内置教务视图仅在 Electron 桌面版中可用；纯浏览器版请使用「会话」页的网页内直接登录。</div>
+          </div>
+        </section>
+
+        <!-- ==================== VIEW 3: 课程 (CATALOG) ==================== -->
+        <section id="view-catalog" class="view-section" hidden>
+          <div class="page-head">
+            <div>
+              <h1 class="page-title">课程目录</h1>
+              <p class="page-subtitle">浏览已加载的 EAMS 教学班，搜索并批量加入监控列表。</p>
+            </div>
+            <div class="page-actions">
+              <button id="refresh-catalog" class="btn" type="button">刷新课程表</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="catalog-toolbar">
+              <div class="catalog-search-box">
+                <input id="catalog-search" type="search" aria-label="搜索课程" placeholder="搜索课程名、代码或教学班序号...">
+              </div>
+              <label class="auto-switch">
+                <input id="catalog-auto" type="checkbox">
+                <span><strong>允许自动选课</strong>（仅对本次加入的课程启用；默认仅监控通知）</span>
+              </label>
+              <span id="catalog-count" class="subtle">0 已选择</span>
+            </div>
+
+            <div id="catalog" class="catalog-list">
+              <div class="empty-state">先前往「会话」页连接 EAMS 会话，再读取课程表。</div>
+            </div>
+
+            <div class="catalog-foot">
+              <span id="catalog-summary" class="subtle">0 个教学班</span>
+              <button id="add-targets" class="btn btn-primary" type="button" disabled>加入监控</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== VIEW 4: 监控 (MONITOR) ==================== -->
+        <section id="view-monitor" class="view-section" hidden>
+          <div class="page-head">
+            <div>
+              <h1 class="page-title">监控目标</h1>
+              <p class="page-subtitle">实时查看目标教学班余量与选课尝试状态，支持打开页面、核实、核实后重试与释放占用。</p>
+            </div>
+            <div class="page-actions">
+              <button id="check" class="btn" type="button">立即检查</button>
+              <button id="start-monitor" class="btn" type="button">开始监控</button>
+              <button id="start-snatch" class="btn btn-primary" type="button">开始蹲课</button>
+              <button id="stop-monitor" class="btn btn-danger" type="button">停止运行</button>
+            </div>
+          </div>
+
+          <div class="info-strip">
+            <span id="strategy-status">额度策略：conservative · 最近一分钟请求 0 · 剩余预算 - · 限流 0 次</span>
+            <span id="course-summary" class="subtle">计划检查间隔 -</span>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3 class="card-title">目标教学班列表</h3>
+              <span class="subtle">单行支持：打开 / 核实 / 核实后重试 / 释放占用 / 删除</span>
+            </div>
+            <div class="table-wrap">
+              <table>
+                <thead>
+                  <tr>
+                    <th>优先级</th>
+                    <th>教学班序号</th>
+                    <th>课程与授权</th>
+                    <th>状态</th>
+                    <th>已选 / 上限</th>
+                    <th>操作</th>
+                  </tr>
+                </thead>
+                <tbody id="courses">
+                  <tr><td colspan="6" class="empty-state">暂无监控项目</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== VIEW 5: 任务 (SCHEDULE / TASKS) ==================== -->
+        <section id="view-schedule" class="view-section" hidden>
+          <div class="page-head">
+            <div>
+              <h1 class="page-title">任务与定时蹲课</h1>
+              <p class="page-subtitle">配置自动开抢时间并监控预检状态；到点前自动完成只读会话预检，通过后立即启动蹲课。</p>
+            </div>
+            <div class="page-actions">
+              <span id="task-state-pill" class="pill UNKNOWN">已停止</span>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-head">
+                <h3 class="card-title">定时蹲课计划</h3>
+                <span class="subtle">自动补偿本地时区</span>
+              </div>
+              <div class="card-body">
+                <div class="form-grid">
+                  <label class="field">
+                    <span class="field-label">定时开始时间（发现空位立即提交已授权课程）</span>
+                    <input id="schedule-at" type="datetime-local" step="1">
+                  </label>
+                  <label class="auto-switch">
+                    <input id="schedule-direct-submit" type="checkbox">
+                    <span><strong>正点直打模式</strong>（到点跳过首次余量轮询，直接按已缓存 <code>lesson_id</code> 发起选课；默认关闭）</span>
+                  </label>
+                  <div class="page-actions">
+                    <button id="schedule-monitor" class="btn btn-primary" type="button">设置定时蹲课</button>
+                    <button id="cancel-schedule" class="btn btn-danger" type="button">取消定时</button>
+                  </div>
+                  <div class="sim-box">
+                    <div class="sim-row"><span class="subtle">当前倒计时 / 下次检查</span><strong id="task-countdown">-</strong></div>
+                    <div class="sim-row"><span class="subtle">选课额度与预检</span><span id="selection-safety" class="subtle">选课额度：-</span></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <h3 class="card-title">执行模式控制</h3>
+                <span class="subtle">随时可暂停或切换为只读</span>
+              </div>
+              <div class="card-body">
+                <div class="kv-list mb-16">
+                  <div class="kv-row"><span class="kv-key">只读空位监控</span><span class="kv-val">仅检查余量与通知，绝不提交选课</span></div>
+                  <div class="kv-row"><span class="kv-key">蹲课自动提交</span><span class="kv-val">仅提交已授权目标，临时拒绝后可冷却恢复一次</span></div>
+                  <div class="kv-row"><span class="kv-key">普通蹲课顺序</span><span id="task-selection-mode" class="kv-val">—</span></div>
+                  <div class="kv-row"><span class="kv-key">时钟校准补偿</span><span id="task-clock-mode" class="kv-val">未启用</span></div>
+                </div>
+                <div class="page-actions">
+                  <button id="task-start-monitor" class="btn" type="button">开始只读监控</button>
+                  <button id="task-start-snatch" class="btn btn-primary" type="button">立即开始蹲课</button>
+                  <button id="task-stop-monitor" class="btn btn-danger" type="button">停止运行</button>
+                  <button class="btn btn-ghost" data-jump="clock" type="button">前往时钟校准 →</button>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div class="card diagnostics">
+            <div class="card-head">
+              <h3 class="card-title">逐门预检</h3>
+              <button class="btn btn-sm" id="preflight-now" type="button" disabled>立即只读预检</button>
+            </div>
+            <p id="preflight-summary" class="diagnostic-note" aria-live="polite">连接会话后可检查课程，预检不会提交选课。</p>
+            <div class="table-wrap">
+              <table aria-label="逐门预检结果">
+                <thead><tr><th>目标课程</th><th>教学班 ID</th><th>提交动作</th><th>已选</th><th>余量</th><th>学分</th><th>课表</th><th>直打资格</th></tr></thead>
+                <tbody id="preflight-rows"></tbody>
+              </table>
+            </div>
+          </div>
+          <div class="card diagnostics">
+            <div class="card-head">
+              <h3 class="card-title">请求与核实耗时</h3>
+              <span class="subtle" id="timing-window"></span>
+            </div>
+            <div class="table-wrap">
+              <table class="timing-table" aria-label="各阶段耗时，单位毫秒">
+                <thead><tr><th>阶段</th><th>样本</th><th>最近</th><th>P50</th><th>P95</th><th>P99</th></tr></thead>
+                <tbody id="timing-rows"></tbody>
+              </table>
+            </div>
+            <p class="diagnostic-note">触发偏差为正表示晚于计划。P95 表示 95% 的样本不超过该值。发送时刻以程序调用 HTTP 客户端为准。</p>
+            <div class="card-head"><h3 class="card-title">首次核实结果与失败原因</h3><span class="subtle" id="outcome-count"></span></div>
+            <div class="card-body outcome-list" id="outcome-rows"></div>
+          </div>
+        </section>
+
+        <!-- ==================== VIEW 6: 通知 (NOTIFICATIONS & HISTORY) ==================== -->
+        <section id="view-history" class="view-section" hidden>
+          <div class="page-head">
+            <div>
+              <h1 class="page-title">通知与事件记录</h1>
+              <p class="page-subtitle">查看通道配置、待确认的关键告警以及本地 SQLite 持久化的余量与选课历史。</p>
+            </div>
+            <div class="page-actions">
+              <select id="history-filter" class="header-select" aria-label="按课程序号筛选">
+                <option value="">全部课程</option>
+              </select>
+              <button id="history-reload" class="btn" type="button">刷新记录</button>
+            </div>
+          </div>
+
+          <div class="summary-grid-4 mb-16">
+            <div class="summary-card" data-jump="settings">
+              <div class="summary-card-label">桌面通知</div>
+              <div id="notif-desktop" class="summary-card-value">-</div>
+              <div class="summary-card-sub">Windows 系统弹窗</div>
+            </div>
+            <div class="summary-card" data-jump="settings">
+              <div class="summary-card-label">Webhook 通道</div>
+              <div id="notif-webhook" class="summary-card-value">-</div>
+              <div id="notif-webhook-sub" class="summary-card-sub">环境变量配置</div>
+            </div>
+            <div class="summary-card" data-jump="settings">
+              <div class="summary-card-label">声音提醒</div>
+              <div id="notif-sound" class="summary-card-value">-</div>
+              <div class="summary-card-sub">发现空位或关键告警</div>
+            </div>
+            <div class="summary-card" data-jump="history">
+              <div class="summary-card-label">待确认告警</div>
+              <div id="notif-critical-count" class="summary-card-value">0</div>
+              <div id="notif-error-sub" class="summary-card-sub">通道正常</div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h3 class="card-title">最近事件</h3>
+              <span id="history-count" class="subtle">本地 SQLite 记录</span>
+            </div>
+            <ul id="history" class="timeline">
+              <li class="empty-state">暂无历史记录</li>
+            </ul>
+            <div class="card-foot-center">
+              <button id="history-more" class="btn" type="button" disabled>加载更多</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== VIEW 7: 时间 (CLOCK CALIBRATION) ==================== -->
+        <section id="view-clock" class="view-section" hidden>
+          <div class="page-head">
+            <div>
+              <h1 class="page-title">时间校准</h1>
+              <p class="page-subtitle">通过 EAMS 响应头 HTTP Date 错峰区间交集收敛计算时钟偏差，并直接作用于定时蹲课。</p>
+            </div>
+            <div class="page-actions">
+              <a id="open-clock-standalone" class="btn btn-ghost" href="/clock" target="_blank" rel="noopener">独立页打开 ↗</a>
+              <button id="btn-clock-quick" class="btn" type="button">单次快测</button>
+              <button id="btn-clock-calibrate" class="btn btn-primary" type="button">高精度校准（8次）</button>
+              <button id="btn-clock-clear" class="btn btn-danger" type="button">清空样本</button>
+            </div>
+          </div>
+
+          <div class="clock-dual-grid">
+            <div class="clock-hero server">
+              <div class="clock-hero-head">
+                <span class="subtle">EAMS 服务端估计时间</span>
+                <span id="clock-server-tag" class="clock-tag">未校准</span>
+              </div>
+              <div id="clock-server-time" class="clock-digits"><span id="clock-server-hms">--:--:--</span><span id="clock-server-ms" class="clock-ms">.---</span></div>
+              <div class="clock-meta">
+                <span id="clock-server-date" class="subtle">----/--/--</span>
+                <span id="clock-offset-badge" class="offset-chip">偏差 0.0 ms</span>
+              </div>
+            </div>
+            <div class="clock-hero">
+              <div class="clock-hero-head">
+                <span class="subtle">本机系统时间</span>
+                <span id="clock-local-tz" class="clock-tag">本地时区</span>
+              </div>
+              <div id="clock-local-time" class="clock-digits"><span id="clock-local-hms">--:--:--</span><span id="clock-local-ms" class="clock-ms">.---</span></div>
+              <div class="clock-meta">
+                <span id="clock-local-date" class="subtle">----/--/--</span>
+                <span id="clock-updated-at" class="subtle">上次校准：尚未执行</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="summary-grid-4">
+            <div class="summary-card">
+              <div class="summary-card-label">时钟偏差（服务端 − 本机）</div>
+              <div id="cm-offset" class="summary-card-value">未校准</div>
+              <div id="cm-offset-desc" class="summary-card-sub">点击上方按钮探测 EAMS 时间</div>
+            </div>
+            <div class="summary-card">
+              <div class="summary-card-label">估算精度（置信半径）</div>
+              <div id="cm-uncertainty" class="summary-card-value">-</div>
+              <div id="cm-algo" class="summary-card-sub">等待采样</div>
+            </div>
+            <div class="summary-card">
+              <div class="summary-card-label">网络往返耗时 RTT</div>
+              <div id="cm-rtt" class="summary-card-value">-</div>
+              <div id="cm-rtt-range" class="summary-card-sub">最小 / 最大：-</div>
+            </div>
+            <div class="summary-card">
+              <div class="summary-card-label">定时抢课校准状态</div>
+              <div id="cm-enabled" class="summary-card-value">未启用</div>
+              <div id="cm-lead" class="summary-card-sub">提前触发量：0 ms</div>
+            </div>
+          </div>
+
+          <div class="card mb-16">
+            <div class="card-body">
+              <div class="form-row-3">
+                <label class="field">
+                  <span class="field-label">探测目标（仅限本校 EAMS 域名）</span>
+                  <select id="probe-target"></select>
+                </label>
+                <label class="field">
+                  <span class="field-label">采样次数（1–15）</span>
+                  <input id="probe-samples" type="number" min="1" max="15" step="1" value="8">
+                </label>
+                <label class="field">
+                  <span class="field-label">采样间隔（ms）</span>
+                  <input id="probe-spacing" type="number" min="100" max="2000" step="10" value="220">
+                </label>
+              </div>
+              <div class="page-actions actions-end mt-12">
+                <button id="btn-clock-custom" class="btn btn-primary" type="button">按参数执行校准</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="grid-split">
+            <div class="stack">
+              <div class="card">
+                <div class="card-head">
+                  <h3 class="card-title">偏移收敛区间图</h3>
+                  <span id="clock-chart-summary" class="subtle">尚未采集样本</span>
+                </div>
+                <div class="card-body">
+                  <div class="chart-legend-dots">
+                    <span><span class="swatch-box swatch-valid"></span>有效区间</span>
+                    <span><span class="swatch-box swatch-drop"></span>高延迟剔除</span>
+                    <span><span class="swatch-box swatch-inter"></span>收敛交集</span>
+                    <span><span class="swatch-box swatch-est"></span>最终估计偏差</span>
+                  </div>
+                  <div id="clock-interval-chart" class="interval-box">
+                    <div class="empty-state">点击上方「高精度校准（8次）」后，将在此可视化各次 HTTP Date 采样区间收敛过程。</div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="card-head">
+                  <h3 class="card-title">采样明细</h3>
+                  <span id="clock-sample-summary" class="subtle">0 条记录</span>
+                </div>
+                <div class="table-wrap table-wrap-360">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>#</th>
+                        <th>方法 / 状态</th>
+                        <th>服务器 Date</th>
+                        <th>RTT</th>
+                        <th>有效偏差区间 (ms)</th>
+                        <th>中点估算</th>
+                        <th>状态</th>
+                      </tr>
+                    </thead>
+                    <tbody id="clock-samples-body">
+                      <tr><td colspan="7" class="empty-state">暂无采样数据</td></tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+
+            <div class="stack">
+              <div class="card">
+                <div class="card-head">
+                  <h3 class="card-title">应用到定时抢课</h3>
+                  <span class="subtle">写入 courses.json</span>
+                </div>
+                <div class="card-body">
+                  <label class="clock-switch-row">
+                    <input id="cfg-clock-enabled" type="checkbox">
+                    <span>
+                      <strong>启用服务端时钟校准</strong><br>
+                      <span class="subtle">定时蹲课倒计时将自动补偿 EAMS 与本机之间的时钟偏差。</span>
+                    </span>
+                  </label>
+                  <div class="field mb-12">
+                    <span class="field-label">提前触发补偿（scheduled_lead_ms，0–5000）</span>
+                    <div class="inline-flex-8">
+                      <input id="cfg-clock-lead" type="number" min="0" max="5000" step="1" value="0">
+                      <button id="btn-clock-rec" class="btn" type="button" disabled>填入推荐值</button>
+                    </div>
+                    <span id="clock-rec-hint" class="subtle">完成校准后按 RTT/2 计算单程网络耗时推荐值</span>
+                  </div>
+                  <div class="page-actions actions-end">
+                    <button id="btn-clock-save" class="btn btn-primary" type="button">保存校准设置</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="card">
+                <div class="card-head">
+                  <h3 class="card-title">整点触发模拟预览</h3>
+                  <span id="clock-sim-source" class="subtle">试算模式</span>
+                </div>
+                <div class="card-body">
+                  <label class="field">
+                    <span class="field-label">目标开抢时间（本地时区）</span>
+                    <input id="clock-sim-target" type="datetime-local" step="1">
+                  </label>
+                  <div class="sim-box">
+                    <div class="sim-row"><span class="subtle">按 EAMS 服务端倒计时</span><span id="clock-sim-countdown" class="sim-countdown">--:--.-</span></div>
+                    <div class="sim-row"><span class="subtle">实际本机触发时刻</span><strong id="clock-sim-fire">-</strong></div>
+                    <div class="sim-row"><span class="subtle">相对本机时间修正</span><strong id="clock-sim-delta">0.0 ms</strong></div>
+                    <div class="sim-row"><span class="subtle">生效公式</span><span id="clock-sim-formula" class="subtle">目标时间 − 偏差 − 提前量</span></div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== VIEW 8: 设置 (SETTINGS) ==================== -->
+        <section id="view-settings" class="view-section" hidden>
+          <div class="page-head">
+            <div>
+              <h1 class="page-title">设置</h1>
+              <p class="page-subtitle">查看当前运行参数摘要，或直接编辑并保存 <code>courses.json</code> 完整配置。</p>
+            </div>
+            <div class="page-actions">
+              <button id="format-config" class="btn" type="button">格式化 JSON</button>
+              <button id="save-config" class="btn btn-primary" type="button">保存配置</button>
+            </div>
+          </div>
+
+          <div class="grid-split">
+            <div class="card">
+              <div class="card-head">
+                <h3 class="card-title">courses.json 完整配置</h3>
+                <span id="config-dirty-tag" class="subtle">已与服务端同步</span>
+              </div>
+              <div class="card-body">
+                <textarea id="config" class="code-editor" aria-label="课程配置 JSON" spellcheck="false"></textarea>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <h3 class="card-title">关键参数摘要</h3>
+                <span class="subtle">只读预览</span>
+              </div>
+              <div class="card-body">
+                <div class="kv-list">
+                  <div class="kv-row"><span class="kv-key">常规轮询间隔</span><span id="set-poll-interval" class="kv-val">-</span></div>
+                  <div class="kv-row"><span class="kv-key">请求最小间隔</span><span id="set-req-interval" class="kv-val">-</span></div>
+                  <div class="kv-row"><span class="kv-key">每分钟请求上限</span><span id="set-rpm" class="kv-val">-</span></div>
+                  <div class="kv-row"><span class="kv-key">最大成功选课数</span><span id="set-max-sel" class="kv-val">-</span></div>
+                  <div class="kv-row"><span class="kv-key">额度策略</span><span id="set-quota-policy" class="kv-val">-</span></div>
+                  <div class="kv-row"><span class="kv-key">单次操作发送上限</span><span id="set-max-attempts" class="kv-val">-</span></div>
+                  <div class="kv-row"><span class="kv-key">突发加速查询</span><span id="set-burst" class="kv-val">-</span></div>
+                  <div class="kv-row"><span class="kv-key">历史保留天数</span><span id="set-retention" class="kv-val">-</span></div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <script src="/workbench.js?v=20261224-1" defer></script>
+</body>
+</html>
