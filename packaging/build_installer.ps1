@@ -1,11 +1,14 @@
 ﻿param(
-    [string]$OutputDir = "D:\PYCfile\GetClasses",
-    [string]$AppVersion = "1.0.0",
+    [string]$OutputDir = "",
+    [string]$AppVersion = "1.0.1",
     [switch]$SkipElectron
 )
 
 $ErrorActionPreference = "Stop"
 $ProjectRoot = Split-Path -Parent $PSScriptRoot
+if (-not $OutputDir) {
+    $OutputDir = Join-Path $ProjectRoot "release-artifacts"
+}
 $BuildRoot = Join-Path $env:TEMP "hnfnu-monitor-build"
 $VenvDir = Join-Path $BuildRoot "venv"
 $PyiBuild = Join-Path $BuildRoot "pyi-build"
@@ -37,7 +40,7 @@ $IsccCandidates = @(
 )
 $Iscc = $IsccCandidates | Where-Object { Test-Path $_ } | Select-Object -First 1
 if ($Iscc) {
-    & $Iscc "/DDistDir=$PyiDist\hnfnu-monitor" "/DOutputDir=$OutputDir" "/DAppVersion=$AppVersion" "/DExeName=hnfnu-monitor.exe" "/DOutputBase=hnfnu-monitor-windows-amd64-Setup-$AppVersion" (Join-Path $PSScriptRoot "hnfnu-monitor.iss")
+    & $Iscc "/DDistDir=$PyiDist\hnfnu-monitor" "/DOutputDir=$OutputDir" "/DAppVersion=$AppVersion" "/DExeName=hnfnu-monitor.exe" "/DInstallSubDir=hnfnu-monitor" "/DAppId={{7B64C5A1-9E3A-4C7D-8D51-6A9F08E3E210}" "/DOutputBase=hnfnu-monitor-windows-amd64-Setup-$AppVersion" (Join-Path $PSScriptRoot "hnfnu-monitor.iss")
 }
 
 # 3. Electron standalone desktop zip + installer
@@ -51,7 +54,7 @@ if (-not $SkipElectron) {
             npm install --no-audit --no-fund
         }
         if (Test-Path $ElecOut) { Remove-Item -Recurse -Force $ElecOut }
-        node package-electron.mjs --platform win32 --arch x64 --backend "$PyiDist\hnfnu-monitor" --out $ElecOut
+        node package-electron.mjs --platform win32 --arch x64 --version $AppVersion --backend "$PyiDist\hnfnu-monitor" --out $ElecOut
     } finally {
         Pop-Location
     }
@@ -60,7 +63,7 @@ if (-not $SkipElectron) {
     if (Test-Path $ElecZip) { Remove-Item -Force $ElecZip }
     Compress-Archive -Path $ElecAppDir -DestinationPath $ElecZip -CompressionLevel Optimal
     if ($Iscc) {
-        & $Iscc "/DDistDir=$ElecAppDir" "/DOutputDir=$OutputDir" "/DAppVersion=$AppVersion" "/DExeName=hnfnu-monitor-electron.exe" "/DOutputBase=hnfnu-monitor-electron-windows-amd64-Setup-$AppVersion" (Join-Path $PSScriptRoot "hnfnu-monitor.iss")
+        & $Iscc "/DDistDir=$ElecAppDir" "/DOutputDir=$OutputDir" "/DAppVersion=$AppVersion" "/DExeName=hnfnu-monitor-electron.exe" "/DAppTitle=HNFNU 选课监控工作台 (Electron)" "/DInstallSubDir=hnfnu-monitor-electron" "/DAppId={{9C2F1E4B-5A78-4D22-B390-3E8F64A1D729}" "/DOutputBase=hnfnu-monitor-electron-windows-amd64-Setup-$AppVersion" (Join-Path $PSScriptRoot "hnfnu-monitor.iss")
     }
 }
 

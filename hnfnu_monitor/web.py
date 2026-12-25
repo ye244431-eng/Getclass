@@ -65,6 +65,7 @@ class WebMonitorController:
 
         self._store = StatusStore(database)
 
+        self._store.recover_inflight_attempts()
         self._store.cleanup_history(self._config.history_retention_days)
 
         self._notifier = Notifier(self._config.notifications)
@@ -107,7 +108,10 @@ class WebMonitorController:
     async def _metrics_loop(self) -> None:
         try:
             while True:
-                self._sys_metrics.sample(force=True)
+                try:
+                    await asyncio.to_thread(self._sys_metrics.sample, True)
+                except Exception:
+                    pass
                 await asyncio.sleep(self._sys_metrics.SAMPLE_INTERVAL_SECONDS)
         except asyncio.CancelledError:
             raise
@@ -164,7 +168,8 @@ class WebMonitorController:
 
             async def _sync_and_capture() -> list[CourseRow]:
                 cookie_source = getattr(browser, "_cookie_source", "")
-                if not browser.ready or cookie_source != "pasted":
+                cookies_loaded = getattr(browser, "_cookies_loaded", browser.ready)
+                if not cookies_loaded or cookie_source in {"", "edge"}:
                     await browser.sync_edge_cookies()
                 rows = await browser.capture_course_page()
                 return list(rows) if rows is not None else []
@@ -179,6 +184,8 @@ class WebMonitorController:
                 self._last_action = f"已同步 EAMS 登录状态并加载 {len(self._course_catalog)} 个教学班。"
             else:
                 self._last_action = "EAMS HTTP 会话已连接，现在可以读取课程表或开始监控。"
+            if self._monitor is not None:
+                self._monitor.clear_unavailable_status()
 
             self._maybe_restore_schedule_task()
             return self._last_action
@@ -223,6 +230,8 @@ class WebMonitorController:
                 self._set_catalog(await session.read_course_rows(force_catalog_refresh=True))
             else:
                 self._set_catalog(await session.read_course_rows())
+            if self._monitor is not None:
+                self._monitor.clear_unavailable_status()
             self._maybe_restore_schedule_task()
             self._last_action = f"Connected to EAMS over HTTP with {source}; loaded {len(self._course_catalog)} classes."
 
@@ -283,6 +292,8 @@ class WebMonitorController:
                 self._set_catalog(rows)
             except Exception as load_err:
                 discovered["catalog_note"] = str(load_err)
+        if self._monitor is not None:
+            self._monitor.clear_unavailable_status()
         self._maybe_restore_schedule_task()
         return discovered
 
@@ -353,15 +364,20 @@ class WebMonitorController:
         course_list_url: object = "",
         course_count_url: object = "",
         auto_discover: bool = True,
+        cookies: object = None,
     ) -> dict[str, object]:
         async with self._operation_lock:
             session = await self._ensure_session()
             if hasattr(session, "reset_backoff"):
                 session.reset_backoff()
+            cookie_list = cookies if isinstance(cookies, list) and cookies else None
             header = str(cookie_header or "").strip()
-            if not header:
+            if not cookie_list and not header:
                 raise ValueError("内置教务页面尚未检测到 EAMS 登录 Cookie，请先在内置页面完成登录。")
-            await session.set_cookie_header(header, source="electron_embedded")
+            if cookie_list is not None and hasattr(session, "set_cookies"):
+                await session.set_cookies(cookie_list, source="electron_embedded")
+            else:
+                await session.set_cookie_header(header, source="electron_embedded")
             discovered = await self._post_login_bootstrap(
                 session,
                 course_list_url=str(course_list_url or ""),
@@ -606,6 +622,7 @@ class WebMonitorController:
             raise
         except Exception as error:
             self._schedule_task = None
+            self._finish_schedule()
             self._last_action = f"定时启动失败，{error}"
             await self._notifier.emit(NotificationEvent("scheduled_preflight_failed", "", "ERROR", self._last_action))
 
@@ -635,7 +652,7 @@ class WebMonitorController:
             async with self._operation_lock:
                 config = self._config
                 browser = self._require_browser()
-                if not browser.ready:
+                if not browser.ready and getattr(browser, "_cookie_source", "") in {"", "edge"}:
                     await browser.sync_edge_cookies()
                 if isinstance(browser, EamsHttpSession):
                     if not await browser.warm_selection_context():
@@ -1364,9 +1381,22 @@ def _origin_allowed(request: web.Request) -> bool:
     return origin_name == host_name
 
 
-def _origin_guard() -> web.middleware:
+def _host_is_loopback(request: web.Request) -> bool:
+    try:
+        parsed_host = urlsplit(f"//{request.host}")
+    except ValueError:
+        return False
+    host_name = (parsed_host.hostname or "").lower()
+    return bool(host_name) and _is_loopback_host(host_name)
+
+
+def _origin_guard(enforce_loopback_host: bool = False) -> web.middleware:
     @web.middleware
     async def middleware(request: web.Request, handler: Callable[[web.Request], Awaitable[web.StreamResponse]]) -> web.StreamResponse:
+        if enforce_loopback_host and not _host_is_loopback(request):
+            return web.json_response({"error": "Invalid Host header for local server."}, status=403)
+        if request.path.startswith("/api/") and request.headers.get("Sec-Fetch-Site", "").strip().lower() == "cross-site":
+            return web.json_response({"error": "Cross-site API request rejected."}, status=403)
         if request.method not in SAFE_METHODS and not _origin_allowed(request):
             return web.json_response({"error": "Cross-origin request rejected."}, status=403)
         return await handler(request)
@@ -1526,6 +1556,7 @@ async def auth_embedded_sync(request: web.Request) -> web.Response:
             payload.get("course_list_url", ""),
             payload.get("course_count_url", ""),
             auto_discover=payload.get("auto_discover", True) is not False,
+            cookies=payload.get("cookies"),
         )
         return web.json_response(
             {
@@ -1741,7 +1772,13 @@ async def close_app(app: web.Application) -> None:
 
 def create_app(config_path: Path, profile_dir: Path, database: Path, access_token: str = "") -> web.Application:
 
-    app = web.Application(middlewares=[_security_headers(), _origin_guard(), _access_control(access_token)])
+    app = web.Application(
+        middlewares=[
+            _security_headers(),
+            _origin_guard(enforce_loopback_host=not bool(access_token)),
+            _access_control(access_token),
+        ]
+    )
 
     app[CONTROLLER_KEY] = WebMonitorController(config_path, profile_dir, database)
 
@@ -1771,6 +1808,7 @@ def create_app(config_path: Path, profile_dir: Path, database: Path, access_toke
     app.router.add_post("/api/auth/login/captcha", auth_login_captcha)
     app.router.add_post("/api/auth/login/submit", auth_login_submit)
     app.router.add_post("/api/auth/qr/start", auth_qr_start)
+    app.router.add_post("/api/auth/qr/status", auth_qr_status)
     app.router.add_get("/api/auth/qr/status", auth_qr_status)
     app.router.add_post("/api/auth/qr/cancel", auth_qr_cancel)
     app.router.add_post("/api/auth/embedded/sync", auth_embedded_sync)

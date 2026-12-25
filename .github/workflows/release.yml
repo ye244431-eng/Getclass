@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 1.0.0)"
+        description: "Release version (e.g. 1.0.1)"
         required: false
-        default: "1.0.0"
+        default: "1.0.1"
       platforms:
         description: "Target platforms to build"
         required: false
@@ -141,7 +141,7 @@ jobs:
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             VER="${GITHUB_REF_NAME#v}"
           else
-            VER="${{ inputs.version || '1.0.0' }}"
+            VER="${{ inputs.version || '1.0.1' }}"
           fi
           echo "version=$VER" >> "$GITHUB_OUTPUT"
 
@@ -190,6 +190,7 @@ jobs:
           node package-electron.mjs \
             --platform "${{ matrix.electron_platform }}" \
             --arch "${{ matrix.electron_arch }}" \
+            --version "${{ steps.meta.outputs.version }}" \
             --backend "../dist/hnfnu-monitor" \
             --out "../dist/electron"
 
@@ -280,11 +281,41 @@ jobs:
           files: all-artifacts/*
           generate_release_notes: true
 
-      - name: Attach assets to existing GitHub Release (workflow_dispatch)
+      - name: Attach assets & refresh SHA256SUMS on existing GitHub Release (workflow_dispatch)
         if: github.event_name == 'workflow_dispatch' && inputs.upload_to_tag != ''
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.upload_to_tag }}
+          REPO: ${{ github.repository }}
         run: |
-          gh release upload "$TAG" all-artifacts/* -R "${{ github.repository }}" --clobber
-          echo "Uploaded $(ls -1 all-artifacts | wc -l) assets to release $TAG"
+          shopt -s nullglob
+          FILES=(all-artifacts/*)
+          if [ ${#FILES[@]} -eq 0 ]; then
+            echo "ERROR: No build artifacts were produced to upload." >&2
+            exit 1
+          fi
+          mkdir -p existing-sums
+          gh release download "$TAG" -R "$REPO" -p "SHA256SUMS.txt" -D existing-sums || true
+          python3 - <<'PY'
+          import hashlib
+          from pathlib import Path
+
+          entries: dict[str, str] = {}
+          existing = Path("existing-sums/SHA256SUMS.txt")
+          if existing.is_file():
+              for line in existing.read_text(encoding="utf-8", errors="replace").splitlines():
+                  parts = line.strip().split(None, 1)
+                  if len(parts) == 2:
+                      entries[parts[1].lstrip("*")] = parts[0]
+
+          for artifact in sorted(Path("all-artifacts").iterdir()):
+              if not artifact.is_file() or artifact.name == "SHA256SUMS.txt":
+                  continue
+              digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
+              entries[artifact.name] = digest
+
+          lines = [f"{entries[name]}  {name}" for name in sorted(entries)]
+          Path("all-artifacts/SHA256SUMS.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          PY
+          gh release upload "$TAG" all-artifacts/* -R "$REPO" --clobber
+          echo "Uploaded $(ls -1 all-artifacts | wc -l) assets (including updated SHA256SUMS.txt) to release $TAG"

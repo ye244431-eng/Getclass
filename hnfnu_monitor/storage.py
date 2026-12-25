@@ -478,15 +478,36 @@ class StatusStore:
             raise
         return True
 
+    def recover_inflight_attempts(self) -> int:
+        """Downgrade attempts left in-flight by a previous abrupt process exit so they can be verified or released."""
+        now = datetime.now(timezone.utc).isoformat()
+        inflight = ("SELECTION_PENDING", "SELECTION_SUBMITTING", "SELECTION_SUBMITTED")
+        placeholders = ", ".join("?" for _ in inflight)
+        try:
+            cursor = self._connection.execute(
+                f"UPDATE selection_attempts "
+                f"SET updated_at = ?, status = 'SELECTION_UNVERIFIED', "
+                f"failure_code = CASE WHEN failure_code = '' THEN 'OUTCOME_UNKNOWN' ELSE failure_code END, "
+                f"detail = '上次程序退出时提交或核实尚未结束，请先核实再决定是否重试。' "
+                f"WHERE status IN ({placeholders})",
+                (now, *inflight),
+            )
+            self._connection.commit()
+            return cursor.rowcount
+        except Exception:
+            if self._connection.in_transaction:
+                self._connection.rollback()
+            raise
+
     def cleanup_history(self, retention_days: int) -> int:
         cutoff = datetime.now(timezone.utc).timestamp() - max(1, retention_days) * 86400
         cutoff_text = datetime.fromtimestamp(cutoff, timezone.utc).isoformat()
         try:
             cursor = self._connection.execute("DELETE FROM status_history WHERE observed_at < ?", (cutoff_text,))
-            placeholders = ", ".join("?" for _ in INCOMPLETE_SELECTION_STATUSES)
+            placeholders = ", ".join("?" for _ in RESERVED_SELECTION_STATUSES)
             self._connection.execute(
                 f"DELETE FROM selection_attempts WHERE updated_at < ? AND status NOT IN ({placeholders})",
-                (cutoff_text, *INCOMPLETE_SELECTION_STATUSES),
+                (cutoff_text, *RESERVED_SELECTION_STATUSES),
             )
             self._connection.commit()
         except Exception:

@@ -10,7 +10,7 @@ import socket
 import sys
 
 from hnfnu_monitor.config import MonitorConfig, config_to_dict, load_config
-from hnfnu_monitor.http_client import CoursePageNotReadyError, EamsHttpSession
+from hnfnu_monitor.http_client import CoursePageNotReadyError, EamsHttpSession, LoginRequiredError
 from hnfnu_monitor.monitor import CourseMonitor
 from hnfnu_monitor.storage import StatusStore
 
@@ -94,8 +94,8 @@ async def monitor(args: argparse.Namespace) -> int:
             try:
                 await session.capture_course_page()
                 cookie_ready = True
-            except CoursePageNotReadyError as error:
-                print(f"环境变量 Cookie 尚未就绪：{error}")
+            except (CoursePageNotReadyError, LoginRequiredError) as error:
+                print(f"环境变量 Cookie 尚未就绪或已失效：{error}")
                 cookie_ready = False
         else:
             cookie_ready = False
@@ -105,14 +105,11 @@ async def monitor(args: argparse.Namespace) -> int:
             while True:
                 await asyncio.to_thread(input, "登录完成后按回车同步 HTTP 会话：")
                 try:
-                    if cookie_header:
-                        await session.set_cookie_header(cookie_header, source="environment")
-                    else:
-                        await session.sync_edge_cookies()
+                    await session.sync_edge_cookies()
                     await session.capture_course_page()
                     break
-                except CoursePageNotReadyError as error:
-                    print(f"页面尚未准备好：{error}")
+                except (CoursePageNotReadyError, LoginRequiredError) as error:
+                    print(f"页面尚未准备好或尚未登录：{error}")
         course_monitor = CourseMonitor(config, session, store, interactive=True)
         await course_monitor.run(once=args.command == "check")
     finally:

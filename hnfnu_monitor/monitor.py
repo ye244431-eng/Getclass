@@ -112,6 +112,10 @@ class CourseMonitor:
     def resume_automatic_submissions(self) -> None:
         self._automatic_submissions_enabled = True
 
+    def clear_unavailable_status(self) -> None:
+        self._last_unavailable_status = ""
+        self._consecutive_failures = 0
+
     def arm_camping(self) -> None:
         """Treat every currently open target as a fresh camping observation."""
         self._seen_open.clear()
@@ -129,17 +133,24 @@ class CourseMonitor:
             await asyncio.sleep(self._config.reconcile_interval_seconds)
             try:
                 now = datetime.now(timezone.utc)
-                for attempt in self._store.incomplete_selection_attempts():
+                incomplete = self._store.incomplete_selection_attempts()
+                active_ids = {attempt.id for attempt in incomplete}
+                for stale_id in list(self._reconcile_counts):
+                    if stale_id not in active_ids:
+                        self._reconcile_counts.pop(stale_id, None)
+                for attempt in incomplete:
                     age = (now - datetime.fromisoformat(attempt.attempted_at)).total_seconds()
                     count = self._reconcile_counts.get(attempt.id, 0)
                     if age < self._config.unverified_reconcile_delay_seconds or count >= self._config.unverified_max_reconcile_attempts:
                         continue
                     if self._selection_lock(attempt.course_serial).locked():
                         continue
-                    await self.reconcile_incomplete_attempts((attempt.course_serial,))
+                    checked = await self._reconcile_attempt(attempt)
+                    if not checked:
+                        continue
                     self._reconcile_counts[attempt.id] = count + 1
                     latest = self._store.latest_selection_attempt(attempt.course_serial)
-                    if latest and latest.status in {"SELECTION_UNVERIFIED", "VERIFICATION_REQUIRED"} and count + 1 == self._config.unverified_max_reconcile_attempts:
+                    if latest and latest.status in INCOMPLETE_SELECTION_STATUSES and count + 1 == self._config.unverified_max_reconcile_attempts:
                         await self._emit("selection_stuck", attempt.course_serial, latest.status, "Automatic verification is exhausted; review this result in EAMS.")
                 await self._reverify_successes()
             except asyncio.CancelledError:
@@ -163,33 +174,37 @@ class CourseMonitor:
     def _eligible_course_serials(self) -> tuple[str, ...]:
         return tuple(course.course_serial for course in self._config.courses if course.enabled)
 
+    async def _reconcile_attempt(self, attempt: SelectionAttempt) -> bool:
+        async with self._selection_lock(attempt.course_serial):
+            latest = self._store.latest_selection_attempt(attempt.course_serial)
+            if latest is None or latest.id != attempt.id or latest.status not in INCOMPLETE_SELECTION_STATUSES:
+                return False
+            try:
+                selected = await self._browser.verify_course_selected(attempt.course_serial)
+            except Exception:
+                return False
+            if selected is True:
+                await self._finish_attempt(
+                    latest,
+                    "SELECTION_SUCCESS",
+                    f"EAMS confirmed that {attempt.course_serial} is in the selected course list.",
+                    "selection_reconciled",
+                )
+            elif selected is False and latest.failure_code != "OUTCOME_UNKNOWN":
+                await self._finish_attempt(
+                    latest,
+                    "SELECTION_FAILED",
+                    f"EAMS confirmed that {attempt.course_serial} is not selected.",
+                    "selection_reconciled",
+                )
+            return True
+
     async def reconcile_incomplete_attempts(self, course_serials: tuple[str, ...] | None = None) -> None:
         allowed = set(course_serials) if course_serials is not None else None
         for attempt in self._store.incomplete_selection_attempts():
             if allowed is not None and attempt.course_serial not in allowed:
                 continue
-            async with self._selection_lock(attempt.course_serial):
-                latest = self._store.latest_selection_attempt(attempt.course_serial)
-                if latest is None or latest.id != attempt.id or latest.status not in INCOMPLETE_SELECTION_STATUSES:
-                    continue
-                try:
-                    selected = await self._browser.verify_course_selected(attempt.course_serial)
-                except Exception:
-                    continue
-                if selected is True:
-                    await self._finish_attempt(
-                        latest,
-                        "SELECTION_SUCCESS",
-                        f"EAMS confirmed that {attempt.course_serial} is in the selected course list.",
-                        "selection_reconciled",
-                    )
-                elif selected is False and latest.failure_code != "OUTCOME_UNKNOWN":
-                    await self._finish_attempt(
-                        latest,
-                        "SELECTION_FAILED",
-                        f"EAMS confirmed that {attempt.course_serial} is not selected.",
-                        "selection_reconciled",
-                    )
+            await self._reconcile_attempt(attempt)
 
     def _build_status_records(self, rows: list[CourseRow]) -> list[StatusRecord]:
         return self._store.build_records(self._config.courses, rows)
@@ -251,8 +266,11 @@ class CourseMonitor:
             records = await self._record_unavailable("ERROR", f"Read-only EAMS poll failed: {error}", "monitor_error")
         self.last_records = records
         if rows is not None and not self._last_unavailable_status:
-            if trigger_actions:
-                await self._handle_open_records(records, background_verify=background_verify)
+            await self._handle_open_records(
+                records,
+                allow_submissions=trigger_actions,
+                background_verify=background_verify,
+            )
             self._store.record_observations(records)
             if previous_unavailable:
                 await self._emit("session_recovered", "", "SESSION_RECOVERED", "The EAMS HTTP session recovered.")
@@ -294,20 +312,27 @@ class CourseMonitor:
             await self._emit(event, "", status, detail)
         return records
 
-    async def _handle_open_records(self, records: list[StatusRecord], *, background_verify: bool = False) -> None:
+    async def _handle_open_records(
+        self,
+        records: list[StatusRecord],
+        *,
+        allow_submissions: bool = True,
+        background_verify: bool = False,
+    ) -> None:
         targets = {t.course_serial: t for t in self._config.courses if t.enabled}
         self._seen_open.difference_update(r.course_serial for r in records if r.status in {"FULL", "NOT_FOUND"})
         candidates = [r for r in records if r.status == "OPEN" and r.course_serial in targets]
         candidates.sort(key=lambda r: targets[r.course_serial].priority)
-        self.waiting.clear()
+        if allow_submissions:
+            self.waiting.clear()
         dispatched = False
         for record in candidates:
             serial = record.course_serial
             target = targets[serial]
-            if target not in self._config.courses or not self._automatic_submissions_enabled:
+            if target not in self._config.courses:
                 continue
             first = serial not in self._seen_open
-            if target.auto_click:
+            if allow_submissions and self._automatic_submissions_enabled and target.auto_click:
                 if not self._store.auto_attempt_blocked(serial):
                     if self._config.queue_mode and dispatched:
                         self.waiting[serial] = "WAITING_TURN"
@@ -321,7 +346,7 @@ class CourseMonitor:
                 continue
             self._seen_open.add(serial)
             await self._emit("course_available", serial, record.status, record.detail, record.selected, record.capacity)
-            if not target.auto_click:
+            if not target.auto_click and (allow_submissions or self._interactive):
                 try:
                     await self._browser.focus_course(serial)
                     self._store.record_event(serial, "ROW_OPENED", "Opened the EAMS course list for manual review.")
@@ -457,7 +482,8 @@ class CourseMonitor:
         except Exception as error:
             await self._emit("monitor_error", serial, "ERROR", f"Verification failed: {error}")
         finally:
-            self._verifications.pop(serial, None)
+            if self._verifications.get(serial) is asyncio.current_task():
+                self._verifications.pop(serial, None)
 
     async def _verify_submitted(self, attempt: SelectionAttempt, submitted: SelectionResult) -> SelectionResult:
         started = time.monotonic()
@@ -630,19 +656,15 @@ class CourseMonitor:
 
     async def retry_selection(self, course_serial: str) -> SelectionResult:
         async with self._selection_lock(course_serial):
+            target = self._require_target(course_serial)
+            if not target.auto_click:
+                raise ValueError("该课程未开启「允许自动选课」，请先授权后再重试。")
             attempt = self._store.latest_selection_attempt(course_serial)
             if attempt is not None and attempt.status == "SELECTION_SUCCESS":
                 raise ValueError("A confirmed successful course cannot be submitted again.")
-            if attempt is not None and attempt.status in {
-                "SELECTION_PENDING",
-                "SELECTION_SUBMITTING",
-                "SELECTION_SUBMITTED",
-                "SELECTION_OUTCOME_UNKNOWN",
-                "SELECTION_UNVERIFIED",
-                "VERIFICATION_REQUIRED",
-            }:
+            if attempt is not None and attempt.status in INCOMPLETE_SELECTION_STATUSES:
                 verified = await self._verify_selection(course_serial)
-                if verified.status == "SELECTION_SUCCESS":
+                if verified.status != "SELECTION_FAILED":
                     return verified
             self._manual_retry_serials.add(course_serial)
             try:

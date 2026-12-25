@@ -5,7 +5,7 @@ import ast
 import base64
 from dataclasses import dataclass, replace
 import hashlib
-from http.cookies import SimpleCookie
+import json
 import os
 from pathlib import Path
 import random
@@ -94,6 +94,10 @@ class SubmissionStoppedError(RuntimeError):
     pass
 
 
+class _AuthTimeoutError(RuntimeError):
+    pass
+
+
 @dataclass(frozen=True)
 class SelectionResult:
     status: str
@@ -158,11 +162,34 @@ class LoginChallenge:
         }
 
 
-def parse_login_page(content: bytes | str, page_url: str) -> LoginChallenge:
+def _looks_like_js_login_redirect(html_text: str) -> bool:
+    return bool(
+        re.search(
+            r"(?:location(?:\.href)?\s*=|location\.replace\s*\(|window\.open\s*\()\s*['\"][^'\"]*(?:login|authserver|cas)",
+            html_text,
+            re.IGNORECASE,
+        )
+    )
+
+
+def parse_login_page(content: bytes | str, page_url: str, status_code: int = 200) -> LoginChallenge:
     """Inspect an EAMS or campus CAS login HTML page and extract form fields, SHA1 salt, and CAPTCHA URL."""
     text = content.decode("utf-8", errors="replace") if isinstance(content, bytes) else content
     soup = BeautifulSoup(text, "html.parser")
     plain = " ".join(soup.get_text(" ", strip=True).split())
+    if status_code >= 400:
+        return LoginChallenge(
+            authenticated=False,
+            login_url=page_url,
+            action_url=page_url,
+            method="POST",
+            username_field="username",
+            password_field="password",
+            captcha_field="",
+            captcha_url="",
+            auth_kind="eams",
+            message=f"教务登录页返回异常状态 HTTP {status_code}，请稍后重试。",
+        )
     forms = soup.find_all("form")
     chosen_form: Tag | None = None
     has_password_input = False
@@ -171,7 +198,14 @@ def parse_login_page(content: bytes | str, page_url: str) -> LoginChallenge:
             chosen_form = form
             has_password_input = True
             break
-    if is_school_eams_url(page_url) and not has_password_input and not _looks_like_login(page_url, plain):
+    if (
+        200 <= status_code < 300
+        and is_school_eams_url(page_url)
+        and not has_password_input
+        and bool(plain)
+        and not _looks_like_login(page_url, plain)
+        and not _looks_like_js_login_redirect(text)
+    ):
         return LoginChallenge(
             authenticated=True,
             login_url=page_url,
@@ -462,14 +496,46 @@ def parse_cas_qr_status_response(text: str) -> tuple[str, str]:
         return "confirmed", ""
     if stripped in {"3", "-1", "4"}:
         return "expired", ""
-    lowered = text.lower()
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        parsed = None
+    if isinstance(parsed, dict):
+        nested = parsed.get("data") if isinstance(parsed.get("data"), dict) else {}
+        redirect_url = ""
+        for container in (parsed, nested):
+            for key in ("url", "redirectUrl", "redirect_url", "location"):
+                val = container.get(key)
+                if isinstance(val, str) and val.strip():
+                    redirect_url = val.strip()
+                    break
+            if redirect_url:
+                break
+        candidates = []
+        for container in (parsed, nested):
+            for key in ("status", "code", "state"):
+                if key in container and container[key] is not None:
+                    candidates.append(container[key])
+        for raw_val in candidates:
+            if isinstance(raw_val, bool):
+                continue
+            val_str = str(raw_val).strip().lower()
+            if val_str in {"2", "confirmed", "success", "ok"}:
+                return "confirmed", redirect_url
+            if val_str in {"1", "scanned"}:
+                return "scanned", ""
+            if val_str in {"3", "-1", "4", "expired", "timeout"}:
+                return "expired", ""
+            if val_str in {"0", "waiting"}:
+                return "waiting", ""
+        return "waiting", ""
     url_match = re.search(r"['\"]?(?:url|redirectUrl|redirect_url|location)['\"]?\s*:\s*['\"]([^'\"]+)['\"]", text, re.IGNORECASE)
     redirect_url = url_match.group(1) if url_match else ""
-    if any(k in lowered for k in ('"status":2', '"status":"2"', '"code":2', '"status":"confirmed"', '"status":"success"', '"status":"ok"')):
+    if re.search(r"['\"]?(?:status|code)['\"]?\s*:\s*(?:2(?![0-9])|['\"](?:2|confirmed|success|ok)['\"])", text, re.IGNORECASE):
         return "confirmed", redirect_url
-    if any(k in lowered for k in ('"status":1', '"status":"1"', '"code":1', '"status":"scanned"')):
+    if re.search(r"['\"]?(?:status|code)['\"]?\s*:\s*(?:1(?![0-9])|['\"](?:1|scanned)['\"])", text, re.IGNORECASE):
         return "scanned", ""
-    if any(k in lowered for k in ('"status":3', '"status":"3"', '"status":"expired"', '"status":"timeout"')):
+    if re.search(r"['\"]?(?:status|code)['\"]?\s*:\s*(?:(?:3|-1|4)(?![0-9])|['\"](?:3|-1|4|expired|timeout)['\"])", text, re.IGNORECASE):
         return "expired", ""
     return "waiting", ""
 
@@ -1399,7 +1465,8 @@ class EamsHttpSession:
         self._scheduler = RequestScheduler(self._effective_request_interval(config), config.max_requests_per_minute)
         self._actions_at = 0.0
         self._consecutive_errors = 0
-        self._focused_urls: set[str] = set()
+        self._focused_at: dict[str, float] = {}
+        self._use_env_proxy = False
         self.http_metrics = {
             "429_count": 0,
             "transport_errors": 0,
@@ -1454,21 +1521,39 @@ class EamsHttpSession:
         self._context_warmed = self.selected_list_known = False
         self.known_selected_serials.clear()
 
-    async def start(self) -> None:
-        if self._client is not None:
-            return
+    def _build_http_client(self, *, trust_env: bool) -> httpx.AsyncClient:
         ssl_context = ssl.create_default_context(cafile=certifi.where())
-        self._client = httpx.AsyncClient(
+        return httpx.AsyncClient(
             follow_redirects=False,
             timeout=httpx.Timeout(15.0, connect=3.0),
             limits=httpx.Limits(max_connections=8, max_keepalive_connections=4, keepalive_expiry=60.0),
             verify=ssl_context,
-            trust_env=False,
+            trust_env=trust_env,
             headers={
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/130 Safari/537.36",
                 "Accept-Language": "zh-CN,zh;q=0.9",
             },
         )
+
+    async def start(self) -> None:
+        if self._client is not None:
+            return
+        self._client = self._build_http_client(trust_env=self._use_env_proxy)
+
+    async def _enable_env_proxy(self) -> None:
+        if self._use_env_proxy:
+            return
+        old_client = self._client
+        if old_client is not None and not isinstance(getattr(old_client, "_transport", None), httpx.AsyncHTTPTransport):
+            return
+        self._use_env_proxy = True
+        if old_client is None:
+            return
+        new_client = self._build_http_client(trust_env=True)
+        for cookie in old_client.cookies.jar:
+            new_client.cookies.jar.set_cookie(cookie)
+        self._client = new_client
+        await old_client.aclose()
 
     async def close(self) -> None:
         await self._scheduler.close()
@@ -1515,17 +1600,40 @@ class EamsHttpSession:
         await self.start()
         if "\r" in value or "\n" in value:
             raise ValueError("Cookie header contains invalid line breaks.")
-        parsed = SimpleCookie()
-        parsed.load(value)
-        if not parsed:
+        pairs = _parse_cookie_header(value)
+        if not pairs:
             raise ValueError("Cookie header did not contain any cookies.")
         client = self._require_client()
         self._reset_catalog()
         client.cookies.clear()
-        for name, morsel in parsed.items():
-            client.cookies.set(name, morsel.value, domain=SCHOOL_HOST, path="/")
+        for name, cookie_val in pairs:
+            client.cookies.set(name, cookie_val, domain=SCHOOL_HOST, path="/")
         self._cookies_loaded = True
         self._cookie_source = source
+
+    async def set_cookies(self, cookies: list[dict[str, str]], source: str = "electron_embedded") -> int:
+        await self.start()
+        cleaned: list[tuple[str, str, str, str]] = []
+        for item in cookies:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name", "")).strip()
+            val = str(item.get("value", ""))
+            domain = str(item.get("domain", "") or SCHOOL_HOST).strip()
+            cookie_path = str(item.get("path", "") or "/").strip() or "/"
+            if not name or "\r" in name or "\n" in name or "\r" in val or "\n" in val:
+                continue
+            cleaned.append((name, val, domain, cookie_path))
+        if not cleaned:
+            raise ValueError("Cookie list did not contain any valid cookies.")
+        client = self._require_client()
+        self._reset_catalog()
+        client.cookies.clear()
+        for name, val, domain, cookie_path in cleaned:
+            client.cookies.set(name, val, domain=domain, path=cookie_path)
+        self._cookies_loaded = True
+        self._cookie_source = source
+        return len(cleaned)
 
     async def _auth_request(
         self,
@@ -1550,8 +1658,11 @@ class EamsHttpSession:
 
         async def _send_hop(active_client: httpx.AsyncClient, m: str, u: str, d: dict[str, str] | None, h: dict[str, str]) -> httpx.Response:
             kwargs: dict[str, object] = {"headers": h, "timeout": timeout}
-            if d is not None and m == "POST":
-                kwargs["data"] = d
+            if d is not None:
+                if m == "POST":
+                    kwargs["data"] = d
+                elif m == "GET":
+                    kwargs["params"] = d
             return await active_client.request(m, u, **kwargs)
 
         proxy_client: httpx.AsyncClient | None = None
@@ -1561,7 +1672,7 @@ class EamsHttpSession:
                 try:
                     response = await _send_hop(active_client, current_method, current_url, current_data, current_headers)
                 except (httpx.ConnectTimeout, httpx.ConnectError, httpx.ProxyError) as err:
-                    if active_client is client and not is_mock:
+                    if active_client is client and not is_mock and not self._use_env_proxy:
                         ssl_context = ssl.create_default_context(cafile=certifi.where())
                         proxy_client = httpx.AsyncClient(
                             follow_redirects=False,
@@ -1585,11 +1696,13 @@ class EamsHttpSession:
                             "请确认已连接校园网或学校 VPN 后重试。"
                         ) from err
                 except httpx.TimeoutException as err:
-                    raise RuntimeError(f"连接学校登录服务器超时（{_format_probe_error(err)}），请稍后重试。") from err
+                    raise _AuthTimeoutError(f"连接学校登录服务器超时（{_format_probe_error(err)}），请稍后重试。") from err
 
                 if proxy_client is not None:
                     for cookie in proxy_client.cookies.jar:
-                        client.cookies.set(cookie.name, cookie.value or "", domain=cookie.domain or "", path=cookie.path or "/")
+                        client.cookies.jar.set_cookie(cookie)
+                    await self._enable_env_proxy()
+                    client = self._require_client()
 
                 if not response.is_redirect:
                     return response
@@ -1603,6 +1716,8 @@ class EamsHttpSession:
                 if response.status_code == 303 or (response.status_code in {301, 302} and current_method == "POST"):
                     current_method = "GET"
                     current_data = None
+                if urlparse(target).hostname != urlparse(current_url).hostname:
+                    current_headers.pop("Referer", None)
                 await response.aclose()
                 current_url = target
             raise RuntimeError("登录重定向次数过多，请稍后重试。")
@@ -1646,7 +1761,7 @@ class EamsHttpSession:
 
         response = await self._auth_request("GET", target, allow_qr_hosts=True)
         page_url = str(response.url)
-        challenge = parse_login_page(response.content, page_url)
+        challenge = parse_login_page(response.content, page_url, status_code=response.status_code)
         if challenge.authenticated:
             self._cookies_loaded = True
             self._cookie_source = self._cookie_source or f"qr_{normalized}"
@@ -1677,6 +1792,8 @@ class EamsHttpSession:
                 uuid = uuid_match.group(1)
                 qr_img_url = f"https://open.weixin.qq.com/connect/qrcode/{uuid}"
                 qr_data = await self._fetch_image_data_url(qr_img_url, oauth_final_url, allow_qr_hosts=True)
+                if not qr_data:
+                    raise RuntimeError("未能拉取微信扫码二维码图片，请稍后重试。")
                 parsed_q = parse_qs(urlparse(oauth_final_url).query)
                 callback_url = parsed_q.get("redirect_uri", [""])[0]
                 state_val = parsed_q.get("state", [""])[0]
@@ -1704,6 +1821,8 @@ class EamsHttpSession:
                 parsed_o = urlparse(oauth_final_url)
                 qr_img_url = urljoin(oauth_final_url, wecom_img.group(1)) if wecom_img else f"{parsed_o.scheme}://{parsed_o.netloc}/wwopen/sso/qrImg?key={key}"
                 qr_data = await self._fetch_image_data_url(qr_img_url, oauth_final_url, allow_qr_hosts=True)
+                if not qr_data:
+                    raise RuntimeError("未能拉取企业微信扫码二维码图片，请稍后重试。")
                 parsed_q = parse_qs(parsed_o.query)
                 callback_url = parsed_q.get("redirect_uri", [""])[0]
                 state_val = parsed_q.get("state", [""])[0]
@@ -1802,13 +1921,20 @@ class EamsHttpSession:
         if qr.poll_url:
             sep = "&" if "?" in qr.poll_url else "?"
             poll_target = f"{qr.poll_url}{sep}_={int(time.time() * 1000)}"
-            resp = await self._auth_request(
-                "GET",
-                poll_target,
-                headers={"Referer": qr.login_url, "X-Requested-With": "XMLHttpRequest"},
-                allow_qr_hosts=True,
-                timeout_seconds=8.0,
-            )
+            is_long_poll = qr.protocol in {"wechat_open", "wecom"}
+            try:
+                resp = await self._auth_request(
+                    "GET",
+                    poll_target,
+                    headers={"Referer": qr.login_url, "X-Requested-With": "XMLHttpRequest"},
+                    allow_qr_hosts=True,
+                    timeout_seconds=10.0 if is_long_poll else 8.0,
+                )
+            except _AuthTimeoutError:
+                if is_long_poll:
+                    label = "微信" if qr.provider == "wechat" else "第一师范 APP"
+                    return qr.public_dict("waiting", f"等待「{label}」扫码...")
+                raise
             body = resp.content.decode("utf-8", errors="replace")
             if qr.protocol == "wechat_open":
                 status, code_or_url = parse_wechat_poll_response(body)
@@ -1854,7 +1980,7 @@ class EamsHttpSession:
 
         # Verify final EAMS session.
         home_resp = await self._auth_request("GET", EAMS_HOME_URL, allow_qr_hosts=True)
-        home_check = parse_login_page(home_resp.content, str(home_resp.url))
+        home_check = parse_login_page(home_resp.content, str(home_resp.url), status_code=home_resp.status_code)
         if not home_check.authenticated:
             self._qr_session = None
             return qr.public_dict("failed", "扫码已确认，但未能完成教务系统会话跳转（可能需要先在学校统一认证绑定微信/APP）。")
@@ -1872,7 +1998,7 @@ class EamsHttpSession:
         if not is_school_auth_url(target):
             raise ValueError("登录地址必须属于本校域名（*.hnfnu.edu.cn）。")
         response = await self._auth_request("GET", target)
-        challenge = parse_login_page(response.content, str(response.url))
+        challenge = parse_login_page(response.content, str(response.url), status_code=response.status_code)
         captcha_data_url = ""
         if not challenge.authenticated and challenge.captcha_url:
             captcha_data_url = await self._fetch_captcha_data_url(challenge.captcha_url, challenge.login_url)
@@ -1923,7 +2049,10 @@ class EamsHttpSession:
         if challenge.captcha_field:
             code = captcha.strip()
             if not code:
-                raise ValueError("请输入图形验证码。")
+                return {
+                    **challenge.public_dict(self._login_captcha_data_url),
+                    "error": "请输入图形验证码。",
+                }
             form_data[challenge.captcha_field] = code
 
         response = await self._auth_request(
@@ -1932,11 +2061,12 @@ class EamsHttpSession:
             data=form_data,
             headers={"Referer": challenge.login_url},
         )
-        next_challenge = parse_login_page(response.content, str(response.url))
+        next_challenge = parse_login_page(response.content, str(response.url), status_code=response.status_code)
         if not next_challenge.authenticated:
             # Double check EAMS home in case login returned an intermediate redirect/script page.
             check_resp = await self._auth_request("GET", EAMS_HOME_URL)
-            if is_school_eams_url(str(check_resp.url)) and not _looks_like_login(str(check_resp.url), _response_text(check_resp)):
+            check_check = parse_login_page(check_resp.content, str(check_resp.url), status_code=check_resp.status_code)
+            if check_check.authenticated:
                 next_challenge = LoginChallenge(
                     authenticated=True,
                     login_url=str(check_resp.url),
@@ -2022,7 +2152,7 @@ class EamsHttpSession:
                             "path": str(cookie.get("path", "/")),
                         }
                         for cookie in raw
-                        if str(cookie.get("domain", "")).lstrip(".").endswith(SCHOOL_HOST)
+                        if _cookie_domain_matches(str(cookie.get("domain", "")), SCHOOL_HOST)
                     ]
 
     async def _cookies_from_edge_database(self, debugger_error: Exception) -> list[dict[str, str]]:
@@ -2075,8 +2205,14 @@ class EamsHttpSession:
             pass
         return await self.read_course_rows(force_catalog_refresh=True)
 
-    async def warm_selection_context(self, *, allow_recovery: bool = True) -> bool:
+    async def warm_selection_context(self, *, allow_recovery: bool = True, _locked: bool = False) -> bool:
         """Visit EAMS defaultPage to initialize server session state, known selected courses, and hidden tokens."""
+        if _locked:
+            return await self._warm_selection_context_unlocked(allow_recovery=allow_recovery)
+        async with self._lock:
+            return await self._warm_selection_context_unlocked(allow_recovery=allow_recovery)
+
+    async def _warm_selection_context_unlocked(self, *, allow_recovery: bool = True) -> bool:
         default_page_url = _derive_default_page_url(self._config.course_list_url)
         if not is_course_selection_url(default_page_url) or not self._cookies_loaded:
             return False
@@ -2103,6 +2239,7 @@ class EamsHttpSession:
         self.known_selected_serials = selected_serials if definitive else set()
         soup = BeautifulSoup(response.content, "html.parser")
         self._token_fields = _csrf_fields(soup)
+        self._context_version += 1
         self._catalog_cache = []
         self._actions.clear()
         self._context_warmed = True
@@ -2216,7 +2353,7 @@ class EamsHttpSession:
             config = self._config
             poll_timeout = httpx.Timeout(config.poll_timeout_seconds, connect=min(2.0, config.poll_timeout_seconds))
             if self._context_warmed and time.monotonic() - self._context_warmed_at >= config.action_ttl_seconds:
-                await self.warm_selection_context()
+                await self.warm_selection_context(_locked=True)
             version = self._context_version
             now = time.monotonic()
             cache_valid = (
@@ -2348,6 +2485,10 @@ class EamsHttpSession:
         if not self._config.course_list_url:
             raise CoursePageNotReadyError("Set the current EAMS course-list URL first.")
         url = self._config.course_list_url
+        if "!data.action" in url.lower() or "!querystdcount.action" in url.lower():
+            derived = _derive_default_page_url(url)
+            if is_course_selection_url(derived):
+                url = derived
         try:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2), trust_env=False) as client:
                 async with client.get(f"http://127.0.0.1:{EDGE_DEBUG_PORT}/json") as response:
@@ -2359,14 +2500,23 @@ class EamsHttpSession:
                     return
         except (aiohttp.ClientError, TimeoutError, asyncio.TimeoutError, ValueError, KeyError):
             pass
-        if url not in self._focused_urls:
+        now = time.monotonic()
+        if now - self._focused_at.get(url, 0.0) >= 5.0:
             executable = _edge_executable()
-            subprocess.Popen([executable, f"--user-data-dir={self._profile_dir}", url])
-            self._focused_urls.add(url)
+            subprocess.Popen(
+                [
+                    executable,
+                    f"--user-data-dir={self._profile_dir}",
+                    f"--remote-debugging-port={EDGE_DEBUG_PORT}",
+                    "--remote-debugging-address=127.0.0.1",
+                    url,
+                ]
+            )
+            self._focused_at[url] = now
 
     async def select_course(self, course_serial: str) -> SelectionResult:
         if course_serial not in self._actions or (self._actions_at and time.monotonic() - self._actions_at > self._config.action_ttl_seconds):
-            await self.read_course_rows()
+            await self.read_course_rows(force_catalog_refresh=True)
         action = self._actions.get(course_serial)
         version = self._context_version
         if action is None:
@@ -2384,20 +2534,25 @@ class EamsHttpSession:
         form_data.update(self._token_fields)
         submit_timeout = httpx.Timeout(self._config.submit_timeout_seconds, connect=min(3.0, self._config.submit_timeout_seconds))
         queued = time.monotonic()
+        method_upper = action.method.upper()
+        req_kwargs: dict[str, object] = {"headers": headers, "timeout": submit_timeout}
+        if method_upper == "GET":
+            if form_data:
+                req_kwargs["params"] = form_data
+        else:
+            req_kwargs["data"] = form_data
         async with self._submit_semaphore:
             response = await self._request(
-                action.method,
+                method_upper,
                 action.url,
                 retry=False,
                 urgent=True,
-                data=form_data,
-                headers=headers,
-                timeout=submit_timeout,
                 should_send=lambda: (
                     self.submission_allowed(course_serial) and self._context_version == version
                     and self.has_cached_action(course_serial) and self._actions.get(course_serial) == action
                 ),
                 submission=(course_serial, queued),
+                **req_kwargs,
             )
         text = _response_text(response)
         retry_after_seconds = _retry_after_seconds(response.headers.get("Retry-After", ""))
@@ -2467,13 +2622,22 @@ class EamsHttpSession:
                     self.performance.add("dispatch", (started - observed) * 1000)
             try:
                 try:
-                    response = await self._request_with_allowed_redirects(method, url, **kwargs)
+                    response = await self._request_with_allowed_redirects(
+                        method, url, urgent=urgent, priority=priority, **kwargs
+                    )
                 finally:
                     if submission:
                         self.performance.elapsed("submit", started)
                     elif url == (self._config.course_count_url or self._config.course_list_url):
                         self.performance.elapsed("poll", started)
             except httpx.TransportError as error:
+                if (
+                    retryable
+                    and not self._use_env_proxy
+                    and isinstance(error, (httpx.ConnectTimeout, httpx.ConnectError, httpx.ProxyError))
+                    and isinstance(getattr(self._client, "_transport", None), httpx.AsyncHTTPTransport)
+                ):
+                    await self._enable_env_proxy()
                 self.http_metrics["transport_errors"] += 1
                 self._request_failed()
                 last_error = error
@@ -2546,9 +2710,13 @@ class EamsHttpSession:
 
     @property
     def server_offset_seconds(self) -> float:
+        if self._calibration_summary.get("calibrated") and self._calibration_source_kind == "eams":
+            return float(self._calibration_summary["offset_seconds"])
+        if self._clock_samples:
+            return statistics.median(self._clock_samples)
         if self._calibration_summary.get("calibrated"):
             return float(self._calibration_summary["offset_seconds"])
-        return statistics.median(self._clock_samples) if self._clock_samples else 0.0
+        return 0.0
 
     def clear_clock_calibration(self) -> dict[str, object]:
         self._clock_samples.clear()
@@ -2641,16 +2809,20 @@ class EamsHttpSession:
 
         try:
             for index in range(1, count + 1):
-                await self._scheduler.acquire(priority=1, urgent=True)
+                if not is_public_ref:
+                    await self._scheduler.acquire(priority=1, urgent=True)
                 try:
                     wall_started, wall_ended, rtt_ms, status_code, date_header, retry_after = await _probe_once(active_client, probe_method)
                 except httpx.HTTPError as err:
                     if not switched_to_fallback and fallback_client is not None and isinstance(err, (httpx.ConnectError, httpx.ConnectTimeout, httpx.ProxyError)):
                         switched_to_fallback = True
                         active_client = fallback_client
-                        await self._scheduler.acquire(priority=1, urgent=True)
+                        if not is_public_ref:
+                            await self._scheduler.acquire(priority=1, urgent=True)
                         try:
                             wall_started, wall_ended, rtt_ms, status_code, date_header, retry_after = await _probe_once(active_client, probe_method)
+                            if not is_public_ref:
+                                await self._enable_env_proxy()
                         except httpx.HTTPError as fallback_err:
                             last_error = fallback_err
                             failed_count += 1
@@ -2661,7 +2833,8 @@ class EamsHttpSession:
                             continue
                     elif probe_method == "HEAD":
                         probe_method = "GET"
-                        await self._scheduler.acquire(priority=1, urgent=True)
+                        if not is_public_ref:
+                            await self._scheduler.acquire(priority=1, urgent=True)
                         try:
                             wall_started, wall_ended, rtt_ms, status_code, date_header, retry_after = await _probe_once(active_client, probe_method)
                         except httpx.HTTPError as get_err:
@@ -2683,7 +2856,8 @@ class EamsHttpSession:
 
                 if probe_method == "HEAD" and status_code != 429 and (status_code in {400, 403, 404, 405, 501} or not date_header):
                     probe_method = "GET"
-                    await self._scheduler.acquire(priority=1, urgent=True)
+                    if not is_public_ref:
+                        await self._scheduler.acquire(priority=1, urgent=True)
                     try:
                         wall_started, wall_ended, rtt_ms, status_code, date_header, retry_after = await _probe_once(active_client, probe_method)
                     except httpx.HTTPError as get_err:
@@ -2693,11 +2867,13 @@ class EamsHttpSession:
                             await asyncio.sleep(spacing)
                         continue
 
-                self.http_metrics["last_request_ms"] = round(rtt_ms, 2)
+                if not is_public_ref:
+                    self.http_metrics["last_request_ms"] = round(rtt_ms, 2)
                 if status_code == 429:
-                    self.http_metrics["429_count"] += 1
-                    delay = _retry_after_seconds(retry_after)
-                    self._scheduler.defer(delay if delay is not None else 2.0)
+                    if not is_public_ref:
+                        self.http_metrics["429_count"] += 1
+                        delay = _retry_after_seconds(retry_after)
+                        self._scheduler.defer(delay if delay is not None else 2.0)
                     raise RuntimeError("服务器返回 429 限流，已暂停时钟校准，请稍后再试。")
                 if not date_header:
                     last_error = RuntimeError(f"响应（HTTP {status_code}）未包含 Date 响应头，无法计算服务端时间。")
@@ -2766,13 +2942,24 @@ class EamsHttpSession:
         self._calibration_target_url = target
         self._calibration_failed_count = failed_count
         self._calibration_source_kind = "reference" if is_public_ref else "eams"
-        self._clock_samples = [round(item.midpoint_offset_ms / 1000.0, 4) for item in annotated[-9:]]
+        if is_public_ref:
+            self._clock_samples.clear()
+        else:
+            self._clock_samples = [round(item.midpoint_offset_ms / 1000.0, 4) for item in annotated[-9:]]
         return self.clock_status()
 
     async def _defer_requests(self, delay: float) -> None:
         self._scheduler.defer(delay)
 
-    async def _request_with_allowed_redirects(self, method: str, url: str, **kwargs) -> httpx.Response:
+    async def _request_with_allowed_redirects(
+        self,
+        method: str,
+        url: str,
+        *,
+        urgent: bool = False,
+        priority: int = 2,
+        **kwargs,
+    ) -> httpx.Response:
         current_method = method.upper()
         current_url = url
         current_kwargs = dict(kwargs)
@@ -2800,13 +2987,45 @@ class EamsHttpSession:
                     current_kwargs.pop(key, None)
             await response.aclose()
             current_url = target
-            await self._scheduler.acquire(priority=2)
+            await self._scheduler.acquire(priority=0 if urgent else priority, urgent=urgent)
         raise RuntimeError("The EAMS request exceeded the redirect limit.")
 
     def _require_client(self) -> httpx.AsyncClient:
         if self._client is None:
             raise RuntimeError("The EAMS HTTP client has not started.")
         return self._client
+
+
+def _cookie_domain_matches(cookie_domain: str, target_host: str) -> bool:
+    domain = cookie_domain.strip().lstrip(".").lower()
+    host = target_host.strip().lstrip(".").lower()
+    if not domain or not host:
+        return False
+    return domain == host or domain.endswith(f".{host}")
+
+
+def _parse_cookie_header(value: str) -> list[tuple[str, str]]:
+    """Parse a raw Cookie header robustly, tolerating a leading 'Cookie:' prefix and keeping first-seen duplicates."""
+    raw = value.strip()
+    if raw.lower().startswith("cookie:"):
+        raw = raw[7:].strip()
+    reserved = {"path", "domain", "expires", "max-age", "secure", "httponly", "samesite", "version", "comment"}
+    pairs: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for chunk in raw.split(";"):
+        part = chunk.strip()
+        if not part or "=" not in part:
+            continue
+        name, cookie_val = part.split("=", 1)
+        name = name.strip()
+        cookie_val = cookie_val.strip()
+        if not name or name.lower() in reserved or any(ch.isspace() or ch in ":/" for ch in name):
+            continue
+        if name in seen:
+            continue
+        seen.add(name)
+        pairs.append((name, cookie_val))
+    return pairs
 
 
 def _format_probe_error(error: Exception | None) -> str:

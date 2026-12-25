@@ -38,10 +38,11 @@ fs.mkdirSync(stagingDir, { recursive: true });
 fs.copyFileSync(path.join(__dirname, 'main.js'), path.join(stagingDir, 'main.js'));
 fs.copyFileSync(path.join(__dirname, 'preload.js'), path.join(stagingDir, 'preload.js'));
 const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf-8'));
+const appVersion = args.version || pkg.version;
 const prodPkg = {
   name: pkg.name,
   productName: pkg.productName,
-  version: pkg.version,
+  version: appVersion,
   description: pkg.description,
   author: 'hnfnu-monitor',
   main: 'main.js',
@@ -90,7 +91,7 @@ const appPaths = await packager({
   icon: iconOption,
   appBundleId: platform === 'darwin' ? 'edu.hnfnu.monitor' : undefined,
   extraResource: extraResources,
-  appVersion: pkg.version,
+  appVersion,
 });
 
 fs.rmSync(stagingDir, { recursive: true, force: true });

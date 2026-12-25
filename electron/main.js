@@ -13,7 +13,9 @@ let eamsView = null;
 let eamsVisible = false;
 let eamsLoaded = false;
 let backendProcess = null;
+let backendReady = false;
 let quitting = false;
+let cleanupDone = false;
 let capturedUrls = {
   course_list_url: '',
   course_count_url: '',
@@ -21,6 +23,7 @@ let capturedUrls = {
 
 const ALLOWED_QR_HOSTS = new Set([
   'open.weixin.qq.com',
+  'lp.open.weixin.qq.com',
   'open.work.weixin.qq.com',
   'login.work.weixin.qq.com',
 ]);
@@ -121,20 +124,42 @@ function waitForBackend(port, timeoutMs = 25000) {
 function stopBackend() {
   if (!backendProcess || backendProcess.killed || backendProcess.exitCode !== null) {
     backendProcess = null;
-    return;
+    return Promise.resolve();
   }
   const proc = backendProcess;
   backendProcess = null;
-  try {
-    if (process.platform === 'win32') {
+  if (process.platform === 'win32') {
+    try {
       spawnSync('taskkill', ['/PID', String(proc.pid), '/T'], { windowsHide: true, timeout: 1500 });
       if (proc.exitCode === null) {
         spawnSync('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { windowsHide: true, timeout: 3000 });
       }
-    } else {
+    } catch (_) {}
+    return Promise.resolve();
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(killTimer);
+      resolve();
+    };
+    proc.once('exit', finish);
+    try {
       proc.kill('SIGTERM');
+    } catch (_) {
+      finish();
+      return;
     }
-  } catch (_) {}
+    const killTimer = setTimeout(() => {
+      try {
+        if (proc.exitCode === null) proc.kill('SIGKILL');
+      } catch (_) {}
+      finish();
+    }, 1500);
+    killTimer.unref();
+  });
 }
 
 function emitEamsState(extra = {}) {
@@ -177,6 +202,7 @@ function ensureEamsView() {
         if (isCourseSelectionUrl(reqUrl)) {
           if (reqUrl.includes('stdElectCourse!data.action') && capturedUrls.course_list_url !== reqUrl) {
             capturedUrls.course_list_url = reqUrl;
+            capturedUrls.course_count_url = '';
             changed = true;
           } else if (reqUrl.includes('stdElectCourse!queryStdCount.action') && capturedUrls.course_count_url !== reqUrl) {
             capturedUrls.course_count_url = reqUrl;
@@ -207,7 +233,13 @@ function ensureEamsView() {
     return { action: 'deny' };
   });
 
-  eamsView.webContents.on('did-navigate', () => emitEamsState());
+  eamsView.webContents.on('did-navigate', (_event, navUrl) => {
+    const lowered = String(navUrl || '').toLowerCase();
+    if (lowered.includes('login') || /stdelectcourse(?:\!index)?\.action(?:$|\?)/i.test(lowered)) {
+      capturedUrls = { course_list_url: '', course_count_url: '' };
+    }
+    emitEamsState();
+  });
   eamsView.webContents.on('did-navigate-in-page', () => emitEamsState());
   eamsView.webContents.on('did-finish-load', () => emitEamsState({ finished: true }));
   return eamsView;
@@ -230,7 +262,8 @@ function registerIpcHandlers() {
       await view.webContents.loadURL(EAMS_HOME_URL).catch(() => {});
     }
     emitEamsState();
-    return { ok: true, url: view.webContents.getURL(), capturedUrls: { ...capturedUrls } };
+    const finalUrl = view.webContents.isDestroyed() ? '' : view.webContents.getURL();
+    return { ok: true, url: finalUrl, capturedUrls: { ...capturedUrls } };
   });
 
   ipcMain.handle('eams:hide', async () => {
@@ -256,7 +289,8 @@ function registerIpcHandlers() {
     eamsLoaded = true;
     await view.webContents.loadURL(url).catch(() => {});
     emitEamsState();
-    return { ok: true, url: view.webContents.getURL() };
+    const finalUrl = view.webContents.isDestroyed() ? '' : view.webContents.getURL();
+    return { ok: true, url: finalUrl };
   });
 
   ipcMain.handle('eams:reload', async () => {
@@ -275,14 +309,27 @@ function registerIpcHandlers() {
 
   ipcMain.handle('eams:get-session-data', async () => {
     const eamsSession = session.fromPartition(EAMS_PARTITION);
-    const allCookies = await eamsSession.cookies.get({});
-    const schoolCookies = allCookies.filter((cookie) => {
-      const domain = String(cookie.domain || '').replace(/^\./, '').toLowerCase();
-      return domain === 'jwgl.hnfnu.edu.cn' || domain.endsWith('.jwgl.hnfnu.edu.cn');
-    });
+    const urlsToQuery = [EAMS_HOME_URL];
+    if (capturedUrls.course_list_url) urlsToQuery.push(capturedUrls.course_list_url);
+    const dedup = new Map();
+    for (const targetUrl of urlsToQuery) {
+      const list = await eamsSession.cookies.get({ url: targetUrl });
+      for (const cookie of list) {
+        const key = `${cookie.name}\0${cookie.domain || ''}\0${cookie.path || '/'}`;
+        dedup.set(key, {
+          name: String(cookie.name || ''),
+          value: String(cookie.value || ''),
+          domain: String(cookie.domain || 'jwgl.hnfnu.edu.cn'),
+          path: String(cookie.path || '/'),
+        });
+      }
+    }
+    // Sort more specific paths first so flat Cookie headers prefer /eams over / when names collide.
+    const schoolCookies = [...dedup.values()].sort((a, b) => b.path.length - a.path.length);
     const cookieHeader = schoolCookies.map((c) => `${c.name}=${c.value}`).join('; ');
     const currentUrl = eamsView && !eamsView.webContents.isDestroyed() ? eamsView.webContents.getURL() : '';
     return {
+      cookies: schoolCookies,
       cookieHeader,
       cookieCount: schoolCookies.length,
       capturedUrls: { ...capturedUrls },
@@ -359,33 +406,41 @@ if (!gotLock) {
           if (stderrChunks.length > 20) stderrChunks.shift();
         });
       }
-      backendProcess.on('exit', (code) => {
-        if (!quitting && code !== 0 && code !== null) {
+      backendProcess.on('exit', (code, signal) => {
+        if (!quitting && backendReady) {
+          const reason = signal ? `信号 ${signal}` : `退出码 ${code}`;
           dialog.showErrorBox(
             'hnfnu-monitor 后端已退出',
-            `本地服务异常退出（退出码 ${code}）。\n${stderrChunks.join('').slice(-500)}`
+            `本地服务异常退出（${reason}）。\n${stderrChunks.join('').slice(-500)}`
           );
+          quitting = true;
           app.quit();
         }
       });
 
       await waitForBackend(port);
+      backendReady = true;
       createWindow(`http://127.0.0.1:${port}/`);
     } catch (error) {
       dialog.showErrorBox('启动失败', String(error && error.message ? error.message : error));
-      stopBackend();
+      quitting = true;
+      await stopBackend();
       app.quit();
     }
   });
 
-  app.on('before-quit', () => {
+  app.on('before-quit', (event) => {
     quitting = true;
-    stopBackend();
+    if (cleanupDone || !backendProcess) return;
+    event.preventDefault();
+    stopBackend().finally(() => {
+      cleanupDone = true;
+      app.quit();
+    });
   });
 
   app.on('window-all-closed', () => {
     quitting = true;
-    stopBackend();
     app.quit();
   });
 }

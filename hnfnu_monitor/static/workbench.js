@@ -553,7 +553,7 @@ function renderTrendCharts(series) {
 function saveSnapshot() {
   if (!state) return;
   try {
-    const { performance, waiting, scheduled_preflight, ...snapshot } = state;
+    const { performance, waiting, scheduled_preflight, catalog, history, ...snapshot } = state;
     localStorage.setItem(SNAP_KEY, JSON.stringify(snapshot));
   } catch (_) {}
 }
@@ -615,7 +615,10 @@ function renderCourses(s) {
     const record = s.latest?.[course.course_serial];
     const attempt = attempts.get(course.course_serial);
     const useAttemptStatus = attempt && (ACTIVE_ATTEMPT_STATUSES.has(attempt.status) || !record);
-    const status = s.waiting?.[course.course_serial] || (useAttemptStatus ? attempt.status : record?.status) || 'UNKNOWN';
+    const enabled = course.enabled !== false;
+    const status = !enabled
+      ? 'DISABLED'
+      : (s.waiting?.[course.course_serial] || (useAttemptStatus ? attempt.status : record?.status) || 'UNKNOWN');
     const seat = record?.status === 'UNKNOWN' ? '人数未知' : record && record.selected != null ? `${record.selected}/${record.capacity}` : '-';
     const cooldownActive = attempt?.cooldown_until && new Date(attempt.cooldown_until).getTime() > nowMs;
     const histStatus = attempt && !useAttemptStatus ? `${statusLabel(attempt.status)} · ` : '';
@@ -623,21 +626,22 @@ function renderCourses(s) {
       ? `<span class="subtle">${esc(histStatus)}发送 ${attempt.attempt_count || 1} 次${attempt.failure_code ? ' · ' + esc(attempt.failure_code) : ''}${cooldownActive ? ' · 冷却至 ' + esc(fmtClock(attempt.cooldown_until)) : ''}</span>`
       : '';
     const btns = [`<button class="btn btn-sm" data-a="open" data-key="${serial}" data-s="${serial}" type="button">打开</button>`];
-    if (attempt) {
+    if (attempt && enabled) {
       btns.push(`<button class="btn btn-sm" data-a="verify" data-key="${serial}" data-s="${serial}" type="button">核实</button>`);
     }
-    if (attempt && attempt.status !== 'SELECTION_SUCCESS') {
+    if (attempt && enabled && course.auto_click && attempt.status !== 'SELECTION_SUCCESS') {
       btns.push(`<button class="btn btn-sm" data-a="retry" data-key="${serial}" data-s="${serial}" type="button">核实后重试</button>`);
     }
     if (attempt && UNRESOLVED.has(attempt.status)) {
       btns.push(`<button class="btn btn-danger btn-sm" data-a="abandon" data-key="${serial}" data-s="${serial}" type="button">释放占用</button>`);
     }
     btns.push(`<button class="btn btn-danger btn-sm" data-a="delete" data-key="${serial}" data-s="${serial}" type="button">删除</button>`);
+    const modeDesc = !enabled ? '已停用监控' : course.auto_click ? '蹲课自动提交已授权' : '仅监控通知';
     return `<tr>
       <td><strong>#${esc(course.priority)}</strong></td>
       <td><strong>${serial}</strong></td>
-      <td class="cell-note" title="${esc(course.note)}">${esc(course.note || '-')}<br><span class="subtle">${course.auto_click ? '蹲课自动提交已授权' : '仅监控通知'}</span></td>
-      <td><span class="pill ${statusClass(status)}" title="${esc(status)}">${esc(statusLabel(status))}</span></td>
+      <td class="cell-note" title="${esc(course.note)}">${esc(course.note || '-')}<br><span class="subtle">${modeDesc}</span></td>
+      <td><span class="pill ${statusClass(status)}" title="${esc(status)}">${esc(status === 'DISABLED' ? '已停用' : statusLabel(status))}</span></td>
       <td>${seat}${detail ? '<br>' + detail : ''}</td>
       <td><div class="actions-cell">${btns.join('')}</div></td>
     </tr>`;
@@ -1407,7 +1411,7 @@ async function submitDirectLogin(trigger = null) {
     }
     if (payload.state) renderState(mergeState(state, payload.state));
     else await refreshState();
-    applyDiscovered(payload.discovered);
+    applyDiscovered(payload.discovered, true);
     showNotice(payload.message || '网页直登成功', false);
   } catch (error) {
     $('direct-password').value = '';
@@ -1424,6 +1428,7 @@ async function submitDirectLogin(trigger = null) {
 let activeLoginTab = 'password';
 let qrPollTimer = null;
 let qrPollingBusy = false;
+let qrPollErrors = 0;
 
 function stopQrPolling() {
   if (qrPollTimer) {
@@ -1431,6 +1436,7 @@ function stopQrPolling() {
     qrPollTimer = null;
   }
   qrPollingBusy = false;
+  qrPollErrors = 0;
 }
 
 function renderQrState(qr) {
@@ -1501,22 +1507,27 @@ async function pollQrOnce() {
   if (qrPollingBusy || activeLoginTab === 'password') return;
   qrPollingBusy = true;
   try {
-    const payload = await fetchJson('/api/auth/qr/status', { timeoutMs: 12000 });
+    const payload = await fetchJson('/api/auth/qr/status', { method: 'POST', timeoutMs: 18000 });
+    qrPollErrors = 0;
     const qr = payload?.qr;
     renderQrState(qr);
     if (qr?.status === 'confirmed' && qr.authenticated) {
       stopQrPolling();
       if (payload.state) renderState(mergeState(state, payload.state));
       else await refreshState();
-      applyDiscovered(payload.discovered);
+      applyDiscovered(payload.discovered, true);
       showNotice(payload.message || '扫码登录成功', false);
     } else if (qr?.status === 'expired' || qr?.status === 'failed' || qr?.status === 'idle') {
       stopQrPolling();
       if (qr?.message) showNotice(qr.message, qr.status !== 'idle');
     }
   } catch (error) {
-    stopQrPolling();
-    showNotice(error.message, true);
+    qrPollErrors += 1;
+    if (qrPollErrors >= 3) {
+      stopQrPolling();
+      renderQrState({ status: 'failed', message: error.message || '扫码状态轮询失败，请重新获取二维码。' });
+      showNotice(error.message, true);
+    }
   } finally {
     qrPollingBusy = false;
   }
@@ -1529,7 +1540,7 @@ async function startQrLogin(trigger = null) {
   if (!payload?.qr) return;
   renderQrState(payload.qr);
   if (payload.qr.authenticated) {
-    applyDiscovered(payload.discovered);
+    applyDiscovered(payload.discovered, true);
     return;
   }
   if (payload.qr.status === 'waiting' || payload.qr.status === 'scanned') {
@@ -1580,18 +1591,21 @@ if ($('direct-captcha')) {
 async function syncDesktopEmbeddedSession(trigger = null) {
   if (!desktopBridge) return;
   const data = await desktopBridge.getEmbeddedSession();
-  if (!data?.cookieHeader) {
+  if (!data?.cookieHeader && !(Array.isArray(data?.cookies) && data.cookies.length)) {
     showNotice('内置教务页尚未检测到登录 Cookie，请先完成登录。', true);
     return;
   }
   const payload = await runRequest('/api/auth/embedded/sync', 'POST', {
-    cookie_header: data.cookieHeader,
+    cookies: data.cookies || [],
+    cookie_header: data.cookieHeader || '',
     course_list_url: data.capturedUrls?.course_list_url || '',
     course_count_url: data.capturedUrls?.course_count_url || '',
     auto_discover: true,
   }, trigger);
   if (payload) {
-    applyDiscovered(payload.discovered);
+    applyDiscovered(payload.discovered, true);
+    httpDirty = false;
+    saveDraft();
   }
 }
 
@@ -1651,12 +1665,12 @@ if ($('open-clock-standalone')) {
 // HTTP connection form
 $('eams-url').addEventListener('input', () => { httpDirty = true; saveDraft(); });
 $('eams-count-url').addEventListener('input', () => { httpDirty = true; saveDraft(); });
-function applyDiscovered(disc) {
+function applyDiscovered(disc, synced = false) {
   if (!disc) return;
   if (disc.course_list_url) {
     $('eams-url').value = disc.course_list_url;
     $('eams-count-url').value = disc.course_count_url || '';
-    httpDirty = true;
+    httpDirty = !synced;
     saveDraft();
   }
   const wrap = $('discover-profile-wrap');
@@ -1761,7 +1775,16 @@ $('courses').addEventListener('click', (e) => {
   const serial = btn.dataset.s;
   const path = `/api/courses/${encodeURIComponent(serial)}/${action}`;
   if (action === 'open' && desktopBridge) {
-    const targetUrl = state?.config?.course_list_url || 'https://jwgl.hnfnu.edu.cn:9080/eams/stdElectCourse.action';
+    let targetUrl = state?.config?.course_list_url || 'https://jwgl.hnfnu.edu.cn:9080/eams/stdElectCourse.action';
+    try {
+      const parsed = new URL(targetUrl);
+      if (/!(?:data|queryStdCount)\.action$/i.test(parsed.pathname)) {
+        const pid = parsed.searchParams.get('profileId') || parsed.searchParams.get('electionProfile.id') || '';
+        targetUrl = pid
+          ? `${parsed.origin}/eams/stdElectCourse!defaultPage.action?electionProfile.id=${encodeURIComponent(pid)}`
+          : `${parsed.origin}/eams/stdElectCourse.action`;
+      }
+    } catch (_) {}
     openEmbeddedEamsView(targetUrl);
     return;
   }
@@ -1825,7 +1848,10 @@ $('btn-clock-save').addEventListener('click', async (e) => {
     server_clock_enabled: $('cfg-clock-enabled').checked,
     scheduled_lead_ms: Number($('cfg-clock-lead').value) || 0,
   }, e.currentTarget);
-  if (payload) clockSettingsDirty = false;
+  if (payload) {
+    clockSettingsDirty = false;
+    await refreshState();
+  }
 });
 
 // Settings JSON config
@@ -1867,8 +1893,8 @@ try {
   if (tz) $('clock-local-tz').textContent = tz;
 
   const draft = JSON.parse(localStorage.getItem(DRAFT_KEY) || '{}');
-  if (draft.url) { $('eams-url').value = draft.url; httpDirty = true; }
-  if (draft.countUrl) { $('eams-count-url').value = draft.countUrl; httpDirty = true; }
+  if (draft.url) $('eams-url').value = draft.url;
+  if (draft.countUrl) $('eams-count-url').value = draft.countUrl;
   if (draft.search) $('catalog-search').value = draft.search;
   if (draft.auto) $('catalog-auto').checked = true;
 

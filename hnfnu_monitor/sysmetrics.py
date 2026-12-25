@@ -9,6 +9,7 @@ import platform
 import re
 import subprocess
 import sys
+import threading
 import time
 from typing import Any, Callable
 
@@ -264,6 +265,7 @@ class SystemMetricsCollector:
         self._prev_bytes_down = 0
         self._last_sample_mono = 0.0
         self._latest_snapshot: dict[str, Any] = {}
+        self._lock = threading.Lock()
         self.sample(force=True)
 
     @property
@@ -330,77 +332,80 @@ class SystemMetricsCollector:
         return sys_cpu_pct, proc_cpu_pct, mem_total, mem_used, mem_avail, mem_pct, proc_rss
 
     def sample(self, force: bool = False) -> dict[str, Any]:
-        now_mono = time.monotonic()
-        elapsed = now_mono - self._last_sample_mono
-        if not force and self._latest_snapshot and elapsed < 1.5:
+        with self._lock:
+            now_mono = time.monotonic()
+            elapsed = now_mono - self._last_sample_mono
+            if not force and self._latest_snapshot and elapsed < 1.5:
+                return self._latest_snapshot
+
+            sys_cpu_pct, proc_cpu_pct, mem_total, mem_used, mem_avail, mem_pct, proc_rss = self._read_cpu_and_memory()
+            http_stats = self._http_stats_provider() or {}
+            req_total = int(http_stats.get("total_requests", 0) or 0)
+            bytes_up = int(http_stats.get("bytes_sent", 0) or 0)
+            bytes_down = int(http_stats.get("bytes_received", 0) or 0)
+
+            dt = max(1.0, elapsed) if self._last_sample_mono > 0 else self.SAMPLE_INTERVAL_SECONDS
+            req_rate = max(0.0, (req_total - self._prev_req_total) / dt) if self._last_sample_mono > 0 else 0.0
+            up_rate = max(0.0, (bytes_up - self._prev_bytes_up) / dt) if self._last_sample_mono > 0 else 0.0
+            down_rate = max(0.0, (bytes_down - self._prev_bytes_down) / dt) if self._last_sample_mono > 0 else 0.0
+
+            self._prev_req_total = req_total
+            self._prev_bytes_up = bytes_up
+            self._prev_bytes_down = bytes_down
+            self._last_sample_mono = now_mono
+
+            now_epoch = time.time()
+            point = {
+                "ts": round(now_epoch, 2),
+                "sys_cpu": round(sys_cpu_pct, 2),
+                "proc_cpu": round(proc_cpu_pct, 2),
+                "sys_mem_pct": round(mem_pct, 2),
+                "proc_mem_pct": round((proc_rss / mem_total * 100.0) if mem_total > 0 else 0.0, 2),
+                "proc_mem_bytes": float(proc_rss),
+                "req_rate": round(req_rate, 3),
+                "bytes_rate": round(up_rate + down_rate, 2),
+                "bytes_up_rate": round(up_rate, 2),
+                "bytes_down_rate": round(down_rate, 2),
+            }
+            self._points.append(point)
+
+            self._latest_snapshot = {
+                "host": self._host_info,
+                "started_at": self._started_at.isoformat(),
+                "uptime_seconds": round(max(0.0, now_mono - self._started_mono), 1),
+                "sample_interval_seconds": self.SAMPLE_INTERVAL_SECONDS,
+                "cpu": {
+                    "system_percent": round(sys_cpu_pct, 1),
+                    "process_percent": round(proc_cpu_pct, 1),
+                },
+                "memory": {
+                    "system_percent": round(mem_pct, 1),
+                    "total_bytes": mem_total,
+                    "used_bytes": mem_used,
+                    "available_bytes": mem_avail,
+                    "process_rss_bytes": proc_rss,
+                },
+                "eams": {
+                    "total_requests": req_total,
+                    "request_rate": round(req_rate, 2),
+                    "bytes_sent": bytes_up,
+                    "bytes_received": bytes_down,
+                    "total_bytes": bytes_up + bytes_down,
+                    "bytes_rate": round(up_rate + down_rate, 1),
+                },
+            }
             return self._latest_snapshot
 
-        sys_cpu_pct, proc_cpu_pct, mem_total, mem_used, mem_avail, mem_pct, proc_rss = self._read_cpu_and_memory()
-        http_stats = self._http_stats_provider() or {}
-        req_total = int(http_stats.get("total_requests", 0) or 0)
-        bytes_up = int(http_stats.get("bytes_sent", 0) or 0)
-        bytes_down = int(http_stats.get("bytes_received", 0) or 0)
-
-        dt = max(1.0, elapsed) if self._last_sample_mono > 0 else self.SAMPLE_INTERVAL_SECONDS
-        req_rate = max(0.0, (req_total - self._prev_req_total) / dt) if self._last_sample_mono > 0 else 0.0
-        up_rate = max(0.0, (bytes_up - self._prev_bytes_up) / dt) if self._last_sample_mono > 0 else 0.0
-        down_rate = max(0.0, (bytes_down - self._prev_bytes_down) / dt) if self._last_sample_mono > 0 else 0.0
-
-        self._prev_req_total = req_total
-        self._prev_bytes_up = bytes_up
-        self._prev_bytes_down = bytes_down
-        self._last_sample_mono = now_mono
-
-        now_epoch = time.time()
-        point = {
-            "ts": round(now_epoch, 2),
-            "sys_cpu": round(sys_cpu_pct, 2),
-            "proc_cpu": round(proc_cpu_pct, 2),
-            "sys_mem_pct": round(mem_pct, 2),
-            "proc_mem_pct": round((proc_rss / mem_total * 100.0) if mem_total > 0 else 0.0, 2),
-            "proc_mem_bytes": float(proc_rss),
-            "req_rate": round(req_rate, 3),
-            "bytes_rate": round(up_rate + down_rate, 2),
-            "bytes_up_rate": round(up_rate, 2),
-            "bytes_down_rate": round(down_rate, 2),
-        }
-        self._points.append(point)
-
-        self._latest_snapshot = {
-            "host": self._host_info,
-            "started_at": self._started_at.isoformat(),
-            "uptime_seconds": round(max(0.0, now_mono - self._started_mono), 1),
-            "sample_interval_seconds": self.SAMPLE_INTERVAL_SECONDS,
-            "cpu": {
-                "system_percent": round(sys_cpu_pct, 1),
-                "process_percent": round(proc_cpu_pct, 1),
-            },
-            "memory": {
-                "system_percent": round(mem_pct, 1),
-                "total_bytes": mem_total,
-                "used_bytes": mem_used,
-                "available_bytes": mem_avail,
-                "process_rss_bytes": proc_rss,
-            },
-            "eams": {
-                "total_requests": req_total,
-                "request_rate": round(req_rate, 2),
-                "bytes_sent": bytes_up,
-                "bytes_received": bytes_down,
-                "total_bytes": bytes_up + bytes_down,
-                "bytes_rate": round(up_rate + down_rate, 1),
-            },
-        }
-        return self._latest_snapshot
-
     def payload(self, window_minutes: int = 15) -> dict[str, Any]:
+        clamped = max(1, min(window_minutes, 60))
         snapshot = self.sample()
-        cutoff = time.time() - max(1, min(window_minutes, 60)) * 60
-        series = [point for point in self._points if point["ts"] >= cutoff]
-        if not series and self._points:
-            series = [self._points[-1]]
+        with self._lock:
+            cutoff = time.time() - clamped * 60
+            series = [point for point in self._points if point["ts"] >= cutoff]
+            if not series and self._points:
+                series = [self._points[-1]]
         return {
             **snapshot,
-            "window_minutes": window_minutes,
+            "window_minutes": clamped,
             "series": series,
         }

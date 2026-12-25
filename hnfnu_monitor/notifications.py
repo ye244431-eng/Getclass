@@ -120,7 +120,16 @@ class Notifier:
         worker = self._worker
         if worker is None or worker.done():
             return
-        await self._queue.put(None)
+        while self._queue.full():
+            try:
+                self._queue.get_nowait()
+                self._queue.task_done()
+            except asyncio.QueueEmpty:
+                break
+        try:
+            self._queue.put_nowait(None)
+        except asyncio.QueueFull:
+            pass
         try:
             await asyncio.wait_for(worker, timeout=10)
         except (TimeoutError, asyncio.TimeoutError):
@@ -140,7 +149,7 @@ class Notifier:
                     if event is None:
                         return
                     errors: list[str] = []
-                    if self._config.sound and event.event in CRITICAL_EVENTS:
+                    if self._config.sound and (event.event in CRITICAL_EVENTS or event.event == "course_available"):
                         try:
                             await asyncio.to_thread(self._sound)
                         except Exception as error:
@@ -205,8 +214,8 @@ class Notifier:
         elif sys.platform == "darwin":
             osascript = shutil.which("osascript")
             if osascript:
-                safe_title = title.replace("\\", "\\\\").replace('"', '\\"')
-                safe_msg = msg.replace("\\", "\\\\").replace('"', '\\"')
+                safe_title = title.replace("\r", " ").replace("\n", " ").replace("\\", "\\\\").replace('"', '\\"')
+                safe_msg = msg.replace("\r", " ").replace("\n", " ").replace("\\", "\\\\").replace('"', '\\"')
                 subprocess.run(
                     [osascript, "-e", f'display notification "{safe_msg}" with title "{safe_title}"'],
                     check=False,
@@ -216,7 +225,7 @@ class Notifier:
         elif sys.platform.startswith("linux"):
             notify_send = shutil.which("notify-send")
             if notify_send:
-                subprocess.run([notify_send, title, msg], check=False, timeout=5)
+                subprocess.run([notify_send, "--", title, msg], check=False, timeout=5)
                 return
         print("\a", end="", flush=True)
 
