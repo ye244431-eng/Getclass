@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 
 from .config import CourseTarget, MonitorConfig
 from .eams import CourseRow
@@ -19,7 +19,6 @@ class CourseMonitor:
         browser: EamsHttpSession,
         store: StatusStore,
         notifier: Notifier | None = None,
-        interactive: bool = False,
         verification_delays: tuple[float, ...] | None = None,
     ) -> None:
         self._config = config
@@ -27,7 +26,6 @@ class CourseMonitor:
         self._store = store
         self._notifier = notifier or Notifier(config.notifications)
         self._owns_notifier = notifier is None
-        self._interactive = interactive
         self._verification_delays = config.verification_delays if verification_delays is None else verification_delays
         self._verification_override = verification_delays is not None
         self._selection_locks: dict[str, asyncio.Lock] = {}
@@ -346,12 +344,10 @@ class CourseMonitor:
                 continue
             self._seen_open.add(serial)
             await self._emit("course_available", serial, record.status, record.detail, record.selected, record.capacity)
-            if not target.auto_click and (allow_submissions or self._interactive):
+            if not target.auto_click and allow_submissions:
                 try:
                     await self._browser.focus_course(serial)
                     self._store.record_event(serial, "ROW_OPENED", "Opened the EAMS course list for manual review.")
-                    if self._interactive:
-                        await asyncio.to_thread(input, "Review the EAMS course page. Press Enter here when finished: ")
                 except Exception as error:
                     self._store.record_event(serial, "ACTION_FAILED", str(error))
 
@@ -720,23 +716,6 @@ class CourseMonitor:
                 await self._browser.focus_course(course_serial)
             except Exception:
                 pass
-
-    @staticmethod
-    def print_records(records: list[StatusRecord]) -> None:
-        stamp = datetime.now().strftime("%H:%M:%S")
-        for record in records:
-            capacity = "-" if record.selected is None else f"{record.selected}/{record.capacity}"
-            print(f"[{stamp}] {record.status:<16} {record.course_serial:<18} {capacity:<8} {record.detail}")
-
-    async def run(self, once: bool = False) -> None:
-        while True:
-            records = await self.check_once(trigger_actions=False)
-            self.print_records(records)
-            if once:
-                return
-            delay = self.effective_poll_interval_seconds
-            self.next_check_at = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat()
-            await asyncio.sleep(delay)
 
     async def close(self) -> None:
         self.pause_automatic_submissions()

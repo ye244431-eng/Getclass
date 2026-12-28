@@ -12,7 +12,7 @@ RELEASE_DIR="${5:?release output dir required}"
 
 mkdir -p "$RELEASE_DIR"
 
-# 1. Core CLI/Web portable tar.gz (preserves executable permissions and symlinks)
+# 1. Core Web portable tar.gz (preserves executable permissions and symlinks)
 CORE_PARENT="$(dirname "$CORE_DIST")"
 CORE_BASE="$(basename "$CORE_DIST")"
 chmod +x "$CORE_DIST/hnfnu-monitor"

@@ -8,7 +8,6 @@ is_windows = sys.platform == "win32"
 
 datas = [
     (str(project_root / "hnfnu_monitor" / "static"), "hnfnu_monitor/static"),
-    (str(project_root / "courses.example.json"), "."),
 ]
 datas += collect_data_files("certifi")
 if is_windows:

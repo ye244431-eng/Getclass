@@ -13,7 +13,7 @@ RELEASE_DIR="${5:?release output dir required}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 mkdir -p "$RELEASE_DIR"
 
-# 1. Core CLI/Web portable tar.gz
+# 1. Core Web portable tar.gz
 CORE_PARENT="$(dirname "$CORE_DIST")"
 CORE_BASE="$(basename "$CORE_DIST")"
 chmod +x "$CORE_DIST/hnfnu-monitor"

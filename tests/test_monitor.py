@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import redirect_stderr
+import io
 from pathlib import Path
 import sqlite3
 import tempfile
 import unittest
 
+import main as app_main
 from hnfnu_monitor.config import CourseTarget, MonitorConfig, NotificationConfig
 from hnfnu_monitor.http_client import SelectionResult
 from hnfnu_monitor.eams import CourseRow
@@ -44,7 +47,7 @@ class CourseMonitorTests(unittest.TestCase):
             asyncio.run(monitor.close())
             store.close()
 
-    def test_monitor_run_only_checks_seats_without_auto_clicking(self) -> None:
+    def test_read_only_check_does_not_auto_click(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             database = Path(temporary) / "status.sqlite3"
             store = StatusStore(database)
@@ -55,8 +58,8 @@ class CourseMonitorTests(unittest.TestCase):
                 notifications=NotificationConfig(False, False),
             )
             monitor = CourseMonitor(config, browser, store, verification_delays=(0,))
-            asyncio.run(monitor.run(once=True))
-            asyncio.run(monitor.run(once=True))
+            asyncio.run(monitor.check_once(trigger_actions=False))
+            asyncio.run(monitor.check_once(trigger_actions=False))
             asyncio.run(monitor.close())
             store.close()
             self.assertEqual(browser.clicks, [])
@@ -64,3 +67,21 @@ class CourseMonitorTests(unittest.TestCase):
             events = connection.execute("SELECT status FROM status_history WHERE status = 'SELECTION_SUCCESS'").fetchall()
             connection.close()
             self.assertEqual(events, [])
+
+    def test_cli_terminal_modes_removed(self) -> None:
+        project_root = Path(__file__).resolve().parent.parent
+        self.assertFalse((project_root / "hnfnu_monitor" / "legacy_terminal.py").exists())
+        self.assertFalse(hasattr(CourseMonitor, "run"))
+        self.assertFalse(hasattr(CourseMonitor, "print_records"))
+
+        default_args = app_main.parse_args([])
+        self.assertEqual(default_args.command, "web")
+        electron_args = app_main.parse_args(["web", "--no-browser", "--host", "127.0.0.1", "--port", "8765"])
+        self.assertEqual(electron_args.command, "web")
+        self.assertTrue(electron_args.no_browser)
+        self.assertEqual(electron_args.port, 8765)
+
+        for removed in ("run", "check", "init"):
+            with redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit):
+                    app_main.parse_args([removed])

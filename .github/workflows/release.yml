@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 1.0.2)"
+        description: "Release version (e.g. 1.0.3)"
         required: false
-        default: "1.0.2"
+        default: "1.0.3"
       platforms:
         description: "Target platforms to build"
         required: false
@@ -141,7 +141,7 @@ jobs:
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             VER="${GITHUB_REF_NAME#v}"
           else
-            VER="${{ inputs.version || '1.0.2' }}"
+            VER="${{ inputs.version || '1.0.3' }}"
           fi
           echo "version=$VER" >> "$GITHUB_OUTPUT"
 

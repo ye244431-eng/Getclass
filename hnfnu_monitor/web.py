@@ -53,7 +53,7 @@ STATIC_ROOT = _resolve_static_root()
 
 class WebMonitorController:
 
-    """Coordinates the local browser, polling loop, terminal output, and dashboard state."""
+    """Coordinates the local browser, polling loop, and dashboard state."""
 
     def __init__(self, config_path: Path, profile_dir: Path, database: Path) -> None:
 
@@ -418,8 +418,6 @@ class WebMonitorController:
             records = await monitor.check_once(trigger_actions=trigger_actions, background_verify=trigger_actions)
 
             self._set_catalog(monitor.last_rows)
-
-            monitor.print_records(records)
 
             self._latest = records
 

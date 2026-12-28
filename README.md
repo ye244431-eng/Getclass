@@ -1,6 +1,6 @@
 # HNFNU EAMS 直连 HTTP 选课监控工作台
 
-面向湖南第一师范学院（HNFNU）EAMS 教务选课系统的 **Electron 桌面工作台**、**本地 Web 工作台** 与 **终端监控工具**。余量轮询与选课提交均采用直连 HTTPS 请求，严格限制在 `https://jwgl.hnfnu.edu.cn:9080/eams/` 范围内，不使用 Playwright。
+面向湖南第一师范学院（HNFNU）EAMS 教务选课系统的 **Electron 桌面工作台** 与 **本地 Web 工作台**。余量轮询与选课提交均采用直连 HTTPS 请求，严格限制在 `https://jwgl.hnfnu.edu.cn:9080/eams/` 范围内，不使用 Playwright。
 
 > [!IMPORTANT]
 > **合规与署名提示**：本项目仅供个人学习与合理辅助使用，请严格遵守相关法律法规及学校教务系统规则，严禁恶意高频请求或商业牟利。本项目采用 [MIT License](LICENSE) 开源，**允许自由修改与二次创作，但必须保留原协议与作者署名及仓库出处**。详见文末 [免责声明与合规使用说明](#免责声明与合规使用说明) 与 [开源协议与二次创作说明](#开源协议与二次创作说明)。
@@ -15,11 +15,11 @@
   - Windows：`hnfnu-monitor-electron-windows-amd64-Setup-<version>.exe` / 便携 `.zip`
   - macOS：`hnfnu-monitor-electron-macos-<arch>-<version>.dmg` / 便携 `.zip`（首次打开如遇未公证提示，可在终端执行一次 `xattr -cr /Applications/hnfnu-monitor-electron.app`）
   - Linux：`hnfnu-monitor-electron-linux-<arch>-<version>.deb` / 便携 `.tar.gz`
-- **轻量核心版（仅本地 Web 工作台与终端 CLI）**：
+- **轻量核心版（仅本地 Web 工作台）**：
   - Windows：`hnfnu-monitor-windows-amd64-Setup-<version>.exe` / `hnfnu-monitor-windows-<arch>-dynamic.zip`
   - macOS / Linux：`hnfnu-monitor-<os>-<arch>-dynamic.tar.gz`
 
-打包版程序默认以 `web` 模式启动，自动选择可用端口（从 `8765` 开始）并在默认数据目录中初始化 `courses.json` 与 SQLite 数据库：
+打包版程序启动后自动拉起本地 Web 工作台，自动选择可用端口（从 `8765` 开始）并在默认数据目录中初始化 `courses.json` 与 SQLite 数据库：
 
 - Windows：`%LOCALAPPDATA%\hnfnu-monitor`
 - macOS：`~/Library/Application Support/hnfnu-monitor`
@@ -29,8 +29,7 @@
 
 ```powershell
 python -m pip install -r requirements.txt
-python main.py init
-python main.py web
+python main.py
 ```
 
 如需在源码环境启动 **Electron 桌面工作台**（会自动拉起本地 Python 后端）：
@@ -41,7 +40,7 @@ npm install
 npm start
 ```
 
-> 仓库同时提供 `courses.example.json`（常规配置示例，供 `python main.py init` 复制）与 `courses.strategy.example.json`（含突发加速轮询与 `hybrid` 额度策略的进阶示例）。
+> 首次运行会自动初始化默认 `courses.json`；仓库另提供 `courses.example.json`（常规配置示例）与 `courses.strategy.example.json`（含突发加速轮询与 `hybrid` 额度策略的进阶示例）。
 
 ## 登录与 HTTP 会话连接
 
@@ -82,7 +81,7 @@ Web / Electron 工作台包含以下功能视图（支持浅色 / 深色主题�
 
 ## 自适应轮询与请求节奏
 
-监控程序默认每秒检查一次课程余量。该过程为只读监控：**开始监控**（或 **开始只读监控**）以及终端命令 `run` / `check` 绝不会提交选课请求。如需对明确配置了 `auto_click: true` 的课程自动提交选课，请使用 **开始蹲课**（或 **立即开始蹲课**）以及 **设置定时蹲课** 功能。
+监控程序默认每秒检查一次课程余量。该过程为只读监控：**开始监控**（或 **开始只读监控**）绝不会提交选课请求。如需对明确配置了 `auto_click: true` 的课程自动提交选课，请使用 **开始蹲课**（或 **立即开始蹲课**）以及 **设置定时蹲课** 功能。
 
 ```json
 {
@@ -143,28 +142,15 @@ Web / Electron 工作台包含以下功能视图（支持浅色 / 深色主题�
 $env:HNFNU_MONITOR_WEBHOOK_URL = "https://example.com/course-events"
 $env:HNFNU_MONITOR_WEBHOOK_TOKEN = "optional-bearer-token"
 $env:HNFNU_MONITOR_WEBHOOK_SIGNING_KEY = "optional-hmac-sha256-secret"
-python main.py web
+python main.py
 ```
 
 Token 与签名密钥不会写入 `courses.json`。配置 `HNFNU_MONITOR_WEBHOOK_SIGNING_KEY` 时会在请求头附加 `X-HNFNU-Signature`（请求体 HMAC-SHA256 十六进制摘要）。除本地回环地址（loopback）用于开发调试外，Webhook 地址必须使用 HTTPS。发送失败会自动指数退避重试最多 3 次，且不会中断监控运行。
 
-## 终端模式与命令行选项
-
-### 终端只读监控
-
-在 `courses.json` 中配置好 `course_list_url` 后，运行：
+## Web 工作台启动参数与安全机制
 
 ```powershell
-python main.py run     # 持续只读轮询
-python main.py check   # 执行单次只读检查后退出
-```
-
-终端模式会打开专用浏览器供用户登录，随后自动同步其 Cookie；也可以在启动前为当前进程设置 `HNFNU_EAMS_COOKIE` 环境变量直接连接。
-
-### Web 工作台常用参数与安全机制
-
-```powershell
-python main.py web --host 127.0.0.1 --port 8765 --open-browser
+python main.py --host 127.0.0.1 --port 8765 --open-browser
 ```
 
 - 常用参数：`--config`、`--profile-dir`、`--database`、`--host`、`--port`、`--open-browser`、`--no-browser`。
