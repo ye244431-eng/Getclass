@@ -1429,8 +1429,10 @@ let activeLoginTab = 'password';
 let qrPollTimer = null;
 let qrPollingBusy = false;
 let qrPollErrors = 0;
+let qrGeneration = 0;
 
 function stopQrPolling() {
+  qrGeneration += 1;
   if (qrPollTimer) {
     clearInterval(qrPollTimer);
     qrPollTimer = null;
@@ -1452,18 +1454,23 @@ function renderQrState(qr) {
     img.src = qr.qr_data_url;
     img.hidden = false;
     placeholder.hidden = true;
-  } else if (status === 'idle' || status === 'unsupported' || status === 'expired' || status === 'failed') {
+  } else if (status === 'loading' || status === 'idle' || status === 'unsupported' || status === 'expired' || status === 'failed') {
     img.hidden = true;
     img.removeAttribute('src');
     placeholder.hidden = false;
-    placeholder.textContent = status === 'expired'
-      ? '二维码已过期，点击右侧刷新'
-      : status === 'unsupported'
-        ? '当前入口不支持静默拉取二维码'
-        : '点击右侧按钮获取扫码登录二维码';
+    placeholder.textContent = status === 'loading'
+      ? '正在拉取扫码二维码...'
+      : status === 'expired'
+        ? '二维码已过期，点击右侧刷新'
+        : status === 'unsupported'
+          ? '当前入口不支持静默拉取二维码'
+          : status === 'failed'
+            ? '二维码获取或登录失败，点击右侧刷新'
+            : '点击右侧按钮获取扫码登录二维码';
   }
 
   const map = {
+    loading: ['获取中', 'SELECTION_PENDING'],
     waiting: ['等待扫码', 'SELECTION_PENDING'],
     scanned: ['已扫码 · 待确认', 'FULL'],
     confirmed: ['登录成功', 'OPEN'],
@@ -1505,9 +1512,11 @@ function switchLoginTab(tab) {
 
 async function pollQrOnce() {
   if (qrPollingBusy || activeLoginTab === 'password') return;
+  const gen = qrGeneration;
   qrPollingBusy = true;
   try {
-    const payload = await fetchJson('/api/auth/qr/status', { method: 'POST', timeoutMs: 18000 });
+    const payload = await fetchJson('/api/auth/qr/status', { method: 'POST', timeoutMs: 22000 });
+    if (gen !== qrGeneration) return;
     qrPollErrors = 0;
     const qr = payload?.qr;
     renderQrState(qr);
@@ -1522,6 +1531,7 @@ async function pollQrOnce() {
       if (qr?.message) showNotice(qr.message, qr.status !== 'idle');
     }
   } catch (error) {
+    if (gen !== qrGeneration) return;
     qrPollErrors += 1;
     if (qrPollErrors >= 3) {
       stopQrPolling();
@@ -1529,15 +1539,31 @@ async function pollQrOnce() {
       showNotice(error.message, true);
     }
   } finally {
-    qrPollingBusy = false;
+    if (gen === qrGeneration) {
+      qrPollingBusy = false;
+    }
   }
 }
 
 async function startQrLogin(trigger = null) {
   const provider = activeLoginTab === 'app' ? 'app' : 'wechat';
   stopQrPolling();
-  const payload = await runRequest('/api/auth/qr/start', 'POST', { provider }, trigger, { timeoutMs: 30000 });
-  if (!payload?.qr) return;
+  const gen = qrGeneration;
+  renderQrState({
+    status: 'loading',
+    message: provider === 'wechat'
+      ? '正在向统一身份认证平台申请微信扫码二维码，请稍候...'
+      : '正在向统一身份认证平台申请第一师范 APP 扫码二维码，请稍候...',
+  });
+  const payload = await runRequest('/api/auth/qr/start', 'POST', { provider }, trigger, { timeoutMs: 45000 });
+  if (gen !== qrGeneration) return;
+  if (!payload?.qr) {
+    renderQrState({
+      status: 'failed',
+      message: '未能获取扫码二维码，请确认网络畅通后点击「获取 / 刷新二维码」重试。',
+    });
+    return;
+  }
   renderQrState(payload.qr);
   if (payload.qr.authenticated) {
     applyDiscovered(payload.discovered, true);

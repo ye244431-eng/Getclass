@@ -335,7 +335,7 @@ def _extract_login_error(soup: BeautifulSoup) -> str:
 @dataclass(frozen=True)
 class QrLoginSession:
     provider: str           # "wechat" | "app"
-    protocol: str           # "wechat_open" | "wecom" | "cas_qr"
+    protocol: str           # "wechat_open" | "wecom" | "cas_qr" | "lyuap_wx_open" | "lyuap_wx_qr" | "lyuap_app_qr"
     login_url: str
     qr_image_url: str
     poll_url: str
@@ -346,6 +346,9 @@ class QrLoginSession:
     hidden_fields: tuple[tuple[str, str], ...] = ()
     qr_data_url: str = ""
     created_at: float = 0.0
+    service_url: str = ""
+    login_type: str = ""
+    last_code: str = ""
 
     def public_dict(self, status: str, message: str) -> dict[str, object]:
         return {
@@ -357,6 +360,138 @@ class QrLoginSession:
             "login_url": self.login_url,
             "authenticated": status == "confirmed",
         }
+
+
+_LYUAP_RSA_EXPONENT = "010001"
+_LYUAP_RSA_MODULUS = (
+    "00b5eeb166e069920e80bebd1fea4829d3d1f3216f2aabe79b6c47a3c18dcee5"
+    "fd22c2e7ac519cab59198ece036dcf289ea8201e2a0b9ded307f8fb704136eae"
+    "b670286f5ad44e691005ba9ea5af04ada5367cd724b5a26fdb5120cc95b64316"
+    "04bd219c6b7d83a6f8f24b43918ea988a76f93c333aa5a20991493d4eb1117e7b1"
+)
+_LYUAP_TAG = "lyasp"
+
+
+def _lyuap_rsa_encrypt(
+    plaintext: str,
+    exponent_hex: str = _LYUAP_RSA_EXPONENT,
+    modulus_hex: str = _LYUAP_RSA_MODULUS,
+) -> str:
+    """Replicate the OhDave RSA encryptedString routine used by lyuapServer."""
+    e = int(exponent_hex, 16)
+    m = int(modulus_hex, 16)
+    high_index = (m.bit_length() - 1) // 16
+    chunk_size = 2 * high_index
+    raw = [ord(ch) for ch in plaintext]
+    while len(raw) % chunk_size != 0 or not raw:
+        raw.append(0)
+    out_chunks: list[str] = []
+    for i in range(0, len(raw), chunk_size):
+        chunk = raw[i : i + chunk_size]
+        val = 0
+        for r in range(0, len(chunk), 2):
+            val |= (chunk[r] + (chunk[r + 1] << 8)) << (16 * (r // 2))
+        enc = pow(val, e, m)
+        enc_high = (enc.bit_length() - 1) // 16 if enc > 0 else 0
+        out_chunks.append("".join(f"{(enc >> (16 * idx)) & 0xFFFF:04x}" for idx in range(enc_high, -1, -1)))
+    return " ".join(out_chunks)
+
+
+def _lyuap_headers(referer: str, *, json_body: bool = False) -> dict[str, str]:
+    token_plain = f"{_LYUAP_TAG}{int(time.time() * 1000)}"
+    headers = {
+        "Referer": referer,
+        "X-Requested-With": "XMLHttpRequest",
+        "loginToken": "loginToken",
+        "loginUserToken": _lyuap_rsa_encrypt(token_plain),
+    }
+    if json_body:
+        headers["Content-Type"] = "application/json;charset=utf-8"
+    return headers
+
+
+def _normalize_qr_data_url(raw: str) -> str:
+    value = raw.strip()
+    if not value:
+        return ""
+    if value.lower().startswith("data:image/"):
+        return value
+    if re.fullmatch(r"[A-Za-z0-9+/=\r\n]{64,}", value):
+        compact = re.sub(r"\s+", "", value)
+        return f"data:image/png;base64,{compact}"
+    return ""
+
+
+def parse_lyuap_scan_response(text: str) -> tuple[str, dict[str, str]]:
+    """Parse lyuapServer /CheckScan or /weChat/wx/CheckScan JSON into (status, user_payload)."""
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        return "waiting", {}
+    if not isinstance(parsed, dict):
+        return "waiting", {}
+    meta = parsed.get("meta") if isinstance(parsed.get("meta"), dict) else {}
+    data = parsed.get("data")
+    if meta.get("success") and isinstance(data, dict):
+        username = str(data.get("userName") or data.get("username") or "").strip()
+        password = str(data.get("passWord") or data.get("password") or "").strip()
+        service = str(data.get("service") or "").strip()
+        if username:
+            return "confirmed", {"userName": username, "passWord": password, "service": service}
+    msg = str(meta.get("message") or parsed.get("message") or "").strip().lower()
+    if any(k in msg for k in ("过期", "失效", "超时", "expired", "timeout")):
+        return "expired", {}
+    return "waiting", {}
+
+
+def _extract_lyuap_ticket(payload: object) -> tuple[str, str, str, str]:
+    """Extract (ticket, tgt, error_code, error_detail) from lyuapServer /v1/tickets response."""
+    if isinstance(payload, dict):
+        nested = payload.get("data")
+        if isinstance(nested, dict) and nested.get("code"):
+            code = str(nested.get("code") or "").strip()
+            detail = str(nested.get("data") or nested.get("tips") or "").strip()
+            return "", "", code, detail
+        ticket = str(
+            payload.get("ticket")
+            or (nested.get("ticket") if isinstance(nested, dict) else "")
+            or ""
+        ).strip()
+        tgt = str(
+            payload.get("tgt")
+            or (nested.get("tgt") if isinstance(nested, dict) else "")
+            or (nested if isinstance(nested, str) else "")
+            or ""
+        ).strip()
+        return (ticket or tgt), tgt, "", ""
+    if isinstance(payload, str):
+        cleaned = payload.strip().strip('"').strip("'")
+        return cleaned, cleaned, "", ""
+    return "", "", "", ""
+
+
+def _describe_lyuap_ticket_error(code: str, detail: str = "") -> str:
+    upper = code.strip().upper()
+    mapping = {
+        "NOUSER": "扫码认证未通过（未匹配到有效校园账号），请刷新二维码重试。",
+        "PASSERROR": "扫码认证凭证校验失败，请刷新二维码重试。",
+        "USERDISABLED": "该校园账号已被停用，请联系学校信息中心处理。",
+        "USERLOCK": "该校园账号当前处于锁定状态，请稍后重试或联系管理员。",
+        "TWOVERIFY": "该账号已开启二次验证，请先在内置教务页或专用浏览器完成登录。",
+        "ISMODIFYPASS": "统一身份认证要求先修改密码，请先在内置教务页或浏览器完成修改。",
+        "ISBINDOTP": "统一身份认证要求先绑定动态口令，请先在内置教务页或浏览器完成绑定。",
+        "ISPHONEOREMAILORANSWER": "统一身份认证要求补充安全校验信息，请先在内置教务页或浏览器登录一次。",
+        "ISBINDWX": "该账号尚未完成微信绑定，请先在内置教务页或浏览器中扫码绑定。",
+        "ISBINDDING": "统一身份认证要求完成账号绑定，请先在内置教务页或浏览器中操作。",
+        "NETWORKCOMMITMENT": "统一身份认证要求确认网络行为承诺书，请先在内置教务页或浏览器完成确认。",
+        "PENDINGACTIVATE": "该校园账号尚未激活，请先在浏览器完成账号激活。",
+        "NOREGISTER": "当前账号尚未开通教务系统访问权限，请联系管理员。",
+        "NOAUTHORIZATION": "当前账号无权访问教务系统，请确认账号权限。",
+        "PEOPLEMOREACCOUNT": "检测到该扫码账号关联了多个校园身份，请使用内置教务页或账号密码登录并选择对应身份。",
+    }
+    if upper in mapping:
+        return mapping[upper]
+    return f"统一身份认证返回状态 {code}（{detail or '请使用内置教务页完成登录'}）。"
 
 
 def parse_qr_entry(content: bytes | str, page_url: str, provider: str) -> dict[str, object]:
@@ -435,6 +570,25 @@ def parse_qr_entry(content: bytes | str, page_url: str, provider: str) -> dict[s
             "submit_url": submit_url or page_url,
             "hidden_fields": tuple(hidden_fields),
         }
+
+    # 4b. 联奕统一身份认证 SPA (/lyuapServer/login?service=...).
+    if is_school_auth_url(page_url):
+        lyuap_match = re.search(r"(/[^/?#]*lyuapServer)(?:/|$)", parsed_page.path, re.IGNORECASE)
+        lyuap_prefix = lyuap_match.group(1) if lyuap_match else ""
+        if not lyuap_prefix and re.search(r"/lyuapServer(?:/|['\"])", text, re.IGNORECASE):
+            lyuap_prefix = "/lyuapServer"
+        elif not lyuap_prefix and ("id=root" in text or 'id="root"' in text) and "wxlogin.js" in text.lower():
+            lyuap_prefix = "/lyuapServer"
+        if lyuap_prefix:
+            parsed_q = parse_qs(parsed_page.query)
+            service_url = parsed_q.get("service", [""])[0].strip() or EAMS_HOME_URL
+            return {
+                "kind": "lyuap_qr",
+                "cas_base": f"{parsed_page.scheme}://{parsed_page.netloc}{lyuap_prefix}",
+                "service_url": service_url,
+                "hidden_fields": tuple(hidden_fields),
+                "submit_url": submit_url or page_url,
+            }
 
     # 5. Direct QR <img> element on login page (e.g. 第一师范 APP 扫码 tab).
     for img in soup.find_all("img"):
@@ -1467,6 +1621,8 @@ class EamsHttpSession:
         self._consecutive_errors = 0
         self._focused_at: dict[str, float] = {}
         self._use_env_proxy = False
+        self._auth_tls12_fallback = False
+        self._qr_third_party_use_env_proxy: bool | None = None
         self.http_metrics = {
             "429_count": 0,
             "transport_errors": 0,
@@ -1521,8 +1677,10 @@ class EamsHttpSession:
         self._context_warmed = self.selected_list_known = False
         self.known_selected_serials.clear()
 
-    def _build_http_client(self, *, trust_env: bool) -> httpx.AsyncClient:
+    def _build_http_client(self, *, trust_env: bool, tls12: bool = False) -> httpx.AsyncClient:
         ssl_context = ssl.create_default_context(cafile=certifi.where())
+        if tls12:
+            ssl_context.maximum_version = ssl.TLSVersion.TLSv1_2
         return httpx.AsyncClient(
             follow_redirects=False,
             timeout=httpx.Timeout(15.0, connect=3.0),
@@ -1538,22 +1696,26 @@ class EamsHttpSession:
     async def start(self) -> None:
         if self._client is not None:
             return
-        self._client = self._build_http_client(trust_env=self._use_env_proxy)
+        self._client = self._build_http_client(trust_env=self._use_env_proxy, tls12=self._auth_tls12_fallback)
 
-    async def _enable_env_proxy(self) -> None:
-        if self._use_env_proxy:
+    async def _reconfigure_client(self, *, trust_env: bool, tls12: bool) -> None:
+        if self._use_env_proxy == trust_env and self._auth_tls12_fallback == tls12:
             return
         old_client = self._client
         if old_client is not None and not isinstance(getattr(old_client, "_transport", None), httpx.AsyncHTTPTransport):
             return
-        self._use_env_proxy = True
+        self._use_env_proxy = trust_env
+        self._auth_tls12_fallback = tls12
         if old_client is None:
             return
-        new_client = self._build_http_client(trust_env=True)
+        new_client = self._build_http_client(trust_env=trust_env, tls12=tls12)
         for cookie in old_client.cookies.jar:
             new_client.cookies.jar.set_cookie(cookie)
         self._client = new_client
         await old_client.aclose()
+
+    async def _enable_env_proxy(self) -> None:
+        await self._reconfigure_client(trust_env=True, tls12=self._auth_tls12_fallback)
 
     async def close(self) -> None:
         await self._scheduler.close()
@@ -1641,9 +1803,10 @@ class EamsHttpSession:
         url: str,
         *,
         data: dict[str, str] | None = None,
+        json_data: dict[str, object] | None = None,
         headers: dict[str, str] | None = None,
         allow_qr_hosts: bool = False,
-        timeout_seconds: float = 12.0,
+        timeout_seconds: float = 15.0,
     ) -> httpx.Response:
         validator = is_qr_provider_url if allow_qr_hosts else is_school_auth_url
         if not validator(url):
@@ -1653,77 +1816,145 @@ class EamsHttpSession:
         current_method = method.upper()
         current_url = url
         current_data = data
+        current_json = json_data
         current_headers = dict(headers or {})
-        timeout = httpx.Timeout(timeout_seconds, connect=min(5.0, timeout_seconds))
+        timeout = httpx.Timeout(timeout_seconds, connect=min(8.0, timeout_seconds))
 
-        async def _send_hop(active_client: httpx.AsyncClient, m: str, u: str, d: dict[str, str] | None, h: dict[str, str]) -> httpx.Response:
+        async def _send_hop(
+            active_client: httpx.AsyncClient,
+            m: str,
+            u: str,
+            d: dict[str, str] | None,
+            j: dict[str, object] | None,
+            h: dict[str, str],
+        ) -> httpx.Response:
             kwargs: dict[str, object] = {"headers": h, "timeout": timeout}
-            if d is not None:
+            if j is not None and m in {"POST", "PUT", "PATCH"}:
+                kwargs["json"] = j
+            elif d is not None:
                 if m == "POST":
                     kwargs["data"] = d
                 elif m == "GET":
                     kwargs["params"] = d
             return await active_client.request(m, u, **kwargs)
 
-        proxy_client: httpx.AsyncClient | None = None
-        active_client = client
-        try:
-            for _ in range(10):
+        def _make_temp_client(trust_env: bool, tls12: bool) -> httpx.AsyncClient:
+            ssl_context = ssl.create_default_context(cafile=certifi.where())
+            if tls12:
+                ssl_context.maximum_version = ssl.TLSVersion.TLSv1_2
+            return httpx.AsyncClient(
+                follow_redirects=False,
+                timeout=timeout,
+                verify=ssl_context,
+                trust_env=trust_env,
+                headers=dict(client.headers),
+                cookies=client.cookies,
+            )
+
+        for _ in range(10):
+            if is_mock:
                 try:
-                    response = await _send_hop(active_client, current_method, current_url, current_data, current_headers)
+                    response = await _send_hop(client, current_method, current_url, current_data, current_json, current_headers)
                 except (httpx.ConnectTimeout, httpx.ConnectError, httpx.ProxyError) as err:
-                    if active_client is client and not is_mock and not self._use_env_proxy:
-                        ssl_context = ssl.create_default_context(cafile=certifi.where())
-                        proxy_client = httpx.AsyncClient(
-                            follow_redirects=False,
-                            timeout=timeout,
-                            verify=ssl_context,
-                            trust_env=True,
-                            headers=dict(client.headers),
-                            cookies=client.cookies,
-                        )
-                        active_client = proxy_client
-                        try:
-                            response = await _send_hop(active_client, current_method, current_url, current_data, current_headers)
-                        except httpx.HTTPError as proxy_err:
-                            raise RuntimeError(
-                                f"无法连接学校登录服务器（直连与系统代理均失败：{_format_probe_error(proxy_err)}）。"
-                                "请确认已连接校园网或学校 VPN，且本地网络可访问教务系统。"
-                            ) from proxy_err
-                    else:
-                        raise RuntimeError(
-                            f"无法连接学校登录服务器（{_format_probe_error(err)}）。"
-                            "请确认已连接校园网或学校 VPN 后重试。"
-                        ) from err
+                    raise RuntimeError(
+                        f"无法连接学校登录服务器（{_format_probe_error(err)}）。"
+                        "请确认已连接校园网或学校 VPN 后重试。"
+                    ) from err
                 except httpx.TimeoutException as err:
                     raise _AuthTimeoutError(f"连接学校登录服务器超时（{_format_probe_error(err)}），请稍后重试。") from err
+            else:
+                is_school_hop = is_school_auth_url(current_url)
+                if is_school_hop:
+                    pref_env = self._use_env_proxy
+                    pref_tls12 = self._auth_tls12_fallback
+                else:
+                    pref_env = (
+                        self._qr_third_party_use_env_proxy
+                        if self._qr_third_party_use_env_proxy is not None
+                        else False
+                    )
+                    pref_tls12 = False
 
-                if proxy_client is not None:
-                    for cookie in proxy_client.cookies.jar:
-                        client.cookies.jar.set_cookie(cookie)
-                    await self._enable_env_proxy()
-                    client = self._require_client()
+                attempts: list[tuple[bool, bool]] = [(pref_env, pref_tls12)]
+                for cand in (
+                    (not pref_env, True),
+                    (pref_env, True),
+                    (not pref_env, False),
+                ):
+                    if cand not in attempts:
+                        attempts.append(cand)
 
-                if not response.is_redirect:
-                    return response
-                location = response.headers.get("Location", "").strip()
-                if not location:
-                    return response
-                target = urljoin(str(response.url), location)
-                if not validator(target):
-                    await response.aclose()
-                    raise RuntimeError(f"登录重定向目标超出允许域名范围：{urlparse(target).hostname or target}")
-                if response.status_code == 303 or (response.status_code in {301, 302} and current_method == "POST"):
-                    current_method = "GET"
-                    current_data = None
-                if urlparse(target).hostname != urlparse(current_url).hostname:
-                    current_headers.pop("Referer", None)
+                response = None
+                last_connect_err: Exception | None = None
+                for attempt_idx, (use_env, use_tls12) in enumerate(attempts):
+                    hop_connect = (
+                        min(4.0, timeout_seconds)
+                        if attempt_idx == 0 and not use_env and is_school_hop
+                        else min(8.0, timeout_seconds)
+                    )
+                    hop_timeout = httpx.Timeout(timeout_seconds, connect=hop_connect)
+                    reuse_main = (use_env == self._use_env_proxy and use_tls12 == self._auth_tls12_fallback)
+                    temp_client: httpx.AsyncClient | None = None
+                    active_client = client if reuse_main else _make_temp_client(use_env, use_tls12)
+                    if not reuse_main:
+                        temp_client = active_client
+                    try:
+                        kwargs: dict[str, object] = {"headers": current_headers, "timeout": hop_timeout}
+                        if current_json is not None and current_method in {"POST", "PUT", "PATCH"}:
+                            kwargs["json"] = current_json
+                        elif current_data is not None:
+                            if current_method == "POST":
+                                kwargs["data"] = current_data
+                            elif current_method == "GET":
+                                kwargs["params"] = current_data
+                        response = await active_client.request(current_method, current_url, **kwargs)
+                        if temp_client is not None:
+                            for cookie in temp_client.cookies.jar:
+                                client.cookies.jar.set_cookie(cookie)
+                            if is_school_hop:
+                                await self._reconfigure_client(trust_env=use_env, tls12=use_tls12)
+                                client = self._require_client()
+                            else:
+                                self._qr_third_party_use_env_proxy = use_env
+                        break
+                    except (httpx.ConnectTimeout, httpx.ConnectError, httpx.ProxyError) as err:
+                        last_connect_err = err
+                        continue
+                    except httpx.TimeoutException as err:
+                        raise _AuthTimeoutError(
+                            f"连接学校登录服务器超时（{_format_probe_error(err)}），请稍后重试。"
+                        ) from err
+                    finally:
+                        if temp_client is not None:
+                            await temp_client.aclose()
+
+                if response is None:
+                    err_text = _format_probe_error(last_connect_err) if last_connect_err else "连接失败"
+                    raise RuntimeError(
+                        f"无法连接学校登录服务器（直连与系统代理均失败：{err_text}）。"
+                        "请确认已连接校园网或学校 VPN，且本地网络可访问教务系统。"
+                    ) from last_connect_err
+
+            if not response.is_redirect:
+                return response
+            location = response.headers.get("Location", "").strip()
+            if not location:
+                return response
+            target = urljoin(str(response.url), location)
+            if not validator(target):
                 await response.aclose()
-                current_url = target
-            raise RuntimeError("登录重定向次数过多，请稍后重试。")
-        finally:
-            if proxy_client is not None:
-                await proxy_client.aclose()
+                raise RuntimeError(f"登录重定向目标超出允许域名范围：{urlparse(target).hostname or target}")
+            if response.status_code == 303 or (response.status_code in {301, 302} and current_method == "POST"):
+                current_method = "GET"
+                current_data = None
+                current_json = None
+            if urlparse(target).hostname != urlparse(current_url).hostname:
+                current_headers.pop("Referer", None)
+                current_headers.pop("loginUserToken", None)
+                current_headers.pop("loginToken", None)
+            await response.aclose()
+            current_url = target
+        raise RuntimeError("登录重定向次数过多，请稍后重试。")
 
     async def _fetch_image_data_url(self, image_url: str, referer: str, *, allow_qr_hosts: bool = False) -> str:
         validator = is_qr_provider_url if allow_qr_hosts else is_school_auth_url
@@ -1849,6 +2080,167 @@ class EamsHttpSession:
             hidden_fields = tuple(entry.get("hidden_fields") or hidden_fields)
             submit_url = str(entry.get("submit_url") or submit_url)
 
+        if kind == "lyuap_qr":
+            cas_base = str(entry.get("cas_base") or "").rstrip("/")
+            service_url = str(entry.get("service_url") or EAMS_HOME_URL).strip() or EAMS_HOME_URL
+            ticket_submit_url = f"{cas_base}/v1/tickets"
+
+            if normalized == "wechat":
+                # Query loginType to see whether school uses WeChat Open OAuth or direct WeChat QR.
+                is_wx_open = True
+                is_wx_direct = True
+                try:
+                    lt_resp = await self._auth_request(
+                        "GET",
+                        f"{cas_base}/loginType",
+                        headers=_lyuap_headers(page_url),
+                        allow_qr_hosts=True,
+                    )
+                    lt_json = lt_resp.json()
+                    lt_data = lt_json.get("data") if isinstance(lt_json, dict) else None
+                    if isinstance(lt_data, dict):
+                        is_wx_open = str(lt_data.get("isWeChatOpenLogin", "")).strip() == "1"
+                        is_wx_direct = str(lt_data.get("isWeChat", "")).strip() == "1"
+                except Exception:
+                    pass
+
+                if is_wx_open:
+                    info_url = f"{cas_base}/weChat/openLoginInfo?{urlencode({'service': service_url})}"
+                    info_resp = await self._auth_request(
+                        "GET",
+                        info_url,
+                        headers=_lyuap_headers(page_url),
+                        allow_qr_hosts=True,
+                    )
+                    try:
+                        info_json = info_resp.json()
+                    except ValueError:
+                        info_json = None
+                    info_meta = info_json.get("meta") if isinstance(info_json, dict) and isinstance(info_json.get("meta"), dict) else {}
+                    info_data = info_json.get("data") if isinstance(info_json, dict) and isinstance(info_json.get("data"), dict) else {}
+                    app_id = str(info_data.get("appId") or "").strip()
+                    state_val = str(info_data.get("state") or "").strip()
+                    redirect_url = str(info_data.get("redirectUrl") or "").strip()
+                    if info_meta.get("success") and app_id and state_val and redirect_url:
+                        wx_params = urlencode(
+                            {
+                                "appid": app_id,
+                                "scope": "snsapi_login",
+                                "redirect_uri": redirect_url,
+                                "state": state_val,
+                                "login_type": "jssdk",
+                                "self_redirect": "false",
+                                "style": "black",
+                                "fast_login": "1",
+                                "ts": str(int(time.time() * 1000)),
+                            }
+                        )
+                        oauth_url = f"https://open.weixin.qq.com/connect/qrconnect?{wx_params}"
+                        oauth_resp = await self._auth_request(
+                            "GET",
+                            oauth_url,
+                            headers={"Referer": page_url},
+                            allow_qr_hosts=True,
+                        )
+                        oauth_final_url = str(oauth_resp.url)
+                        oauth_text = oauth_resp.content.decode("utf-8", errors="replace")
+                        uuid_match = re.search(r"/connect/qrcode/([A-Za-z0-9_-]+)", oauth_text)
+                        if not uuid_match:
+                            raise RuntimeError("未能解析微信开放平台扫码二维码标识，请稍后重试。")
+                        wx_uuid = uuid_match.group(1)
+                        qr_img_url = f"https://open.weixin.qq.com/connect/qrcode/{wx_uuid}"
+                        qr_data = await self._fetch_image_data_url(qr_img_url, oauth_final_url, allow_qr_hosts=True)
+                        if not qr_data:
+                            raise RuntimeError("未能拉取微信扫码二维码图片，请稍后重试。")
+                        qr_session = QrLoginSession(
+                            provider=normalized,
+                            protocol="lyuap_wx_open",
+                            login_url=page_url,
+                            qr_image_url=qr_img_url,
+                            poll_url=f"https://lp.open.weixin.qq.com/connect/l/qrconnect?uuid={wx_uuid}",
+                            callback_url=f"{cas_base}/weChat/openLogin",
+                            submit_url=ticket_submit_url,
+                            uuid=wx_uuid,
+                            state=state_val,
+                            qr_data_url=qr_data,
+                            created_at=time.monotonic(),
+                            service_url=service_url,
+                            login_type="13",
+                        )
+                        self._qr_session = qr_session
+                        return qr_session.public_dict("waiting", "请使用微信扫一扫下方二维码完成登录。")
+
+                if is_wx_direct:
+                    wx_qr_url = f"{cas_base}/weChat/CreateQRcode?businessType=login&platformType=wx"
+                    wx_resp = await self._auth_request(
+                        "GET",
+                        wx_qr_url,
+                        headers=_lyuap_headers(page_url),
+                        allow_qr_hosts=True,
+                    )
+                    try:
+                        wx_json = wx_resp.json()
+                    except ValueError:
+                        wx_json = None
+                    if isinstance(wx_json, dict):
+                        nested = wx_json.get("data") if isinstance(wx_json.get("data"), dict) else {}
+                        wx_uuid = str(wx_json.get("uuid") or nested.get("uuid") or "").strip()
+                        raw_content = str(wx_json.get("content") or nested.get("content") or "").strip()
+                        qr_data = _normalize_qr_data_url(raw_content)
+                        if not qr_data and raw_content and is_qr_provider_url(urljoin(page_url, raw_content)):
+                            qr_data = await self._fetch_image_data_url(urljoin(page_url, raw_content), page_url, allow_qr_hosts=True)
+                        if wx_uuid and qr_data:
+                            qr_session = QrLoginSession(
+                                provider=normalized,
+                                protocol="lyuap_wx_qr",
+                                login_url=page_url,
+                                qr_image_url=wx_qr_url,
+                                poll_url=f"{cas_base}/weChat/wx/CheckScan",
+                                submit_url=ticket_submit_url,
+                                uuid=wx_uuid,
+                                qr_data_url=qr_data,
+                                created_at=time.monotonic(),
+                                service_url=service_url,
+                                login_type="3",
+                            )
+                            self._qr_session = qr_session
+                            return qr_session.public_dict("waiting", "请使用微信扫一扫下方二维码完成登录。")
+            else:
+                app_qr_url = f"{cas_base}/QrCode?cmd=getQr"
+                app_resp = await self._auth_request(
+                    "GET",
+                    app_qr_url,
+                    headers=_lyuap_headers(page_url),
+                    allow_qr_hosts=True,
+                )
+                try:
+                    app_json = app_resp.json()
+                except ValueError:
+                    app_json = None
+                if isinstance(app_json, dict):
+                    nested = app_json.get("data") if isinstance(app_json.get("data"), dict) else {}
+                    app_uuid = str(app_json.get("uuid") or nested.get("uuid") or "").strip()
+                    raw_content = str(app_json.get("content") or nested.get("content") or "").strip()
+                    qr_data = _normalize_qr_data_url(raw_content)
+                    if not qr_data and raw_content and is_qr_provider_url(urljoin(page_url, raw_content)):
+                        qr_data = await self._fetch_image_data_url(urljoin(page_url, raw_content), page_url, allow_qr_hosts=True)
+                    if app_uuid and qr_data:
+                        qr_session = QrLoginSession(
+                            provider=normalized,
+                            protocol="lyuap_app_qr",
+                            login_url=page_url,
+                            qr_image_url=app_qr_url,
+                            poll_url=f"{cas_base}/CheckScan",
+                            submit_url=ticket_submit_url,
+                            uuid=app_uuid,
+                            qr_data_url=qr_data,
+                            created_at=time.monotonic(),
+                            service_url=service_url,
+                            login_type="4",
+                        )
+                        self._qr_session = qr_session
+                        return qr_session.public_dict("waiting", "请使用「第一师范」APP 扫一扫下方二维码完成登录。")
+
         if kind == "cas_qr":
             token_url = str(entry.get("token_url") or "")
             code_url = str(entry.get("code_url") or "")
@@ -1907,6 +2299,100 @@ class EamsHttpSession:
             "message": f"当前登录页（{urlparse(page_url).hostname or page_url}）未暴露可直接代理的{label}二维码接口；桌面版可直接点击「在内置教务页扫码」，或使用上方账号密码登录。",
         }
 
+    async def _complete_lyuap_ticket_login(
+        self,
+        qr: QrLoginSession,
+        username: str,
+        password: str,
+        service_url: str,
+        login_type: str,
+        *,
+        _retried_multi: bool = False,
+    ) -> dict[str, object]:
+        """Exchange lyuapServer QR scan credentials for a CAS ticket and establish EAMS session."""
+        target_service = (service_url or qr.service_url or EAMS_HOME_URL).strip() or EAMS_HOME_URL
+        if not is_school_auth_url(target_service):
+            target_service = EAMS_HOME_URL
+        form_data = {
+            "username": username.strip(),
+            "password": password.strip(),
+            "service": target_service,
+            "loginType": login_type,
+        }
+        resp = await self._auth_request(
+            "POST",
+            qr.submit_url,
+            data=form_data,
+            headers=_lyuap_headers(qr.login_url),
+            allow_qr_hosts=True,
+        )
+        if resp.status_code not in {200, 201}:
+            self._qr_session = None
+            return qr.public_dict("failed", f"统一身份认证票据接口返回 HTTP {resp.status_code}，请刷新二维码重试。")
+        try:
+            payload: object = resp.json()
+        except ValueError:
+            payload = resp.content.decode("utf-8", errors="replace")
+
+        ticket, tgt, err_code, err_detail = _extract_lyuap_ticket(payload)
+        if err_code:
+            if err_code.upper() == "PEOPLEMOREACCOUNT" and not _retried_multi:
+                try:
+                    multi = json.loads(err_detail)
+                except ValueError:
+                    multi = None
+                users = multi.get("users") if isinstance(multi, dict) else None
+                if isinstance(users, list) and len(users) == 1 and isinstance(users[0], dict):
+                    uid = str(users[0].get("userId") or "").strip()
+                    pwd = str(users[0].get("passWord") or "").strip()
+                    if uid:
+                        return await self._complete_lyuap_ticket_login(
+                            qr,
+                            uid,
+                            pwd,
+                            target_service,
+                            "15",
+                            _retried_multi=True,
+                        )
+            self._qr_session = None
+            return qr.public_dict("failed", _describe_lyuap_ticket_error(err_code, err_detail))
+
+        if not ticket:
+            self._qr_session = None
+            return qr.public_dict("failed", "统一身份认证未返回登录票据，请刷新二维码重试。")
+
+        client = self._require_client()
+        sfrz_host = urlparse(qr.submit_url or qr.login_url).hostname
+        if tgt and sfrz_host:
+            client.cookies.set("CASTGC", tgt, domain=sfrz_host, path="/lyuapServer")
+            client.cookies.set("CASTGC", tgt, domain=sfrz_host, path="/")
+
+        sep = "&" if "?" in target_service else "?"
+        ticket_url = f"{target_service}{sep}{urlencode({'ticket': ticket})}"
+        ticket_resp = await self._auth_request(
+            "GET",
+            ticket_url,
+            headers={"Referer": qr.login_url},
+            allow_qr_hosts=True,
+        )
+        home_check = parse_login_page(
+            ticket_resp.content,
+            str(ticket_resp.url),
+            status_code=ticket_resp.status_code,
+        )
+        if not home_check.authenticated:
+            home_resp = await self._auth_request("GET", EAMS_HOME_URL, allow_qr_hosts=True)
+            home_check = parse_login_page(home_resp.content, str(home_resp.url), status_code=home_resp.status_code)
+        if not home_check.authenticated:
+            self._qr_session = None
+            return qr.public_dict("failed", "扫码已确认，但未能完成教务系统会话跳转（可能需要先在学校统一认证绑定微信/APP）。")
+
+        self._qr_session = None
+        self._reset_catalog()
+        self._cookies_loaded = True
+        self._cookie_source = f"qr_{qr.provider}"
+        return qr.public_dict("confirmed", "扫码登录成功！正在自动识别选课轮次并加载课程表。")
+
     async def poll_qr_login(self) -> dict[str, object]:
         """Poll active QR login session and finalize EAMS cookies once confirmed."""
         qr = self._qr_session
@@ -1916,27 +2402,68 @@ class EamsHttpSession:
             self._qr_session = None
             return qr.public_dict("expired", "二维码已超时过期，请点击刷新重新获取。")
 
+        if qr.protocol in {"lyuap_app_qr", "lyuap_wx_qr"}:
+            label = "微信" if qr.provider == "wechat" else "第一师范 APP"
+            try:
+                if qr.protocol == "lyuap_app_qr":
+                    resp = await self._auth_request(
+                        "POST",
+                        qr.poll_url,
+                        data={"ticket": qr.uuid},
+                        headers=_lyuap_headers(qr.login_url),
+                        allow_qr_hosts=True,
+                        timeout_seconds=10.0,
+                    )
+                else:
+                    resp = await self._auth_request(
+                        "POST",
+                        qr.poll_url,
+                        json_data={"state": qr.uuid},
+                        headers=_lyuap_headers(qr.login_url, json_body=True),
+                        allow_qr_hosts=True,
+                        timeout_seconds=10.0,
+                    )
+            except _AuthTimeoutError:
+                return qr.public_dict("waiting", f"等待「{label}」扫码...")
+            status, scan_data = parse_lyuap_scan_response(resp.content.decode("utf-8", errors="replace"))
+            if status == "waiting":
+                return qr.public_dict("waiting", f"等待「{label}」扫码...")
+            if status == "expired":
+                self._qr_session = None
+                return qr.public_dict("expired", "二维码已过期或已取消，请刷新重新获取。")
+            return await self._complete_lyuap_ticket_login(
+                qr,
+                scan_data.get("userName", ""),
+                scan_data.get("passWord", ""),
+                qr.service_url or scan_data.get("service", "") or EAMS_HOME_URL,
+                qr.login_type or ("4" if qr.protocol == "lyuap_app_qr" else "3"),
+            )
+
         status = "waiting"
         code_or_url = ""
         if qr.poll_url:
             sep = "&" if "?" in qr.poll_url else "?"
-            poll_target = f"{qr.poll_url}{sep}_={int(time.time() * 1000)}"
-            is_long_poll = qr.protocol in {"wechat_open", "wecom"}
+            last_part = f"last={qr.last_code}&" if qr.last_code and qr.protocol in {"wechat_open", "lyuap_wx_open"} else ""
+            poll_target = f"{qr.poll_url}{sep}{last_part}_={int(time.time() * 1000)}"
+            is_long_poll = qr.protocol in {"wechat_open", "wecom", "lyuap_wx_open"}
+            poll_referer = "https://open.weixin.qq.com/" if qr.protocol == "lyuap_wx_open" else qr.login_url
             try:
                 resp = await self._auth_request(
                     "GET",
                     poll_target,
-                    headers={"Referer": qr.login_url, "X-Requested-With": "XMLHttpRequest"},
+                    headers={"Referer": poll_referer, "X-Requested-With": "XMLHttpRequest"},
                     allow_qr_hosts=True,
                     timeout_seconds=10.0 if is_long_poll else 8.0,
                 )
             except _AuthTimeoutError:
                 if is_long_poll:
+                    if qr.last_code == "404":
+                        return qr.public_dict("scanned", "已扫码，请在手机端点击确认登录...")
                     label = "微信" if qr.provider == "wechat" else "第一师范 APP"
                     return qr.public_dict("waiting", f"等待「{label}」扫码...")
                 raise
             body = resp.content.decode("utf-8", errors="replace")
-            if qr.protocol == "wechat_open":
+            if qr.protocol in {"wechat_open", "lyuap_wx_open"}:
                 status, code_or_url = parse_wechat_poll_response(body)
             elif qr.protocol == "wecom":
                 status, code_or_url = parse_wecom_poll_response(body)
@@ -1947,12 +2474,55 @@ class EamsHttpSession:
             label = "微信" if qr.provider == "wechat" else "第一师范 APP"
             return qr.public_dict("waiting", f"等待「{label}」扫码...")
         if status == "scanned":
+            if qr.protocol in {"wechat_open", "lyuap_wx_open"} and qr.last_code != "404":
+                self._qr_session = replace(qr, last_code="404")
             return qr.public_dict("scanned", "已扫码，请在手机端点击确认登录...")
         if status == "expired":
             self._qr_session = None
             return qr.public_dict("expired", "二维码已过期或已取消，请刷新重新获取。")
 
         # Confirmed: complete callback / CAS submit to obtain authenticated EAMS JSESSIONID.
+        if qr.protocol == "lyuap_wx_open":
+            if not code_or_url:
+                self._qr_session = None
+                return qr.public_dict("failed", "微信扫码确认后未返回授权码，请刷新二维码重试。")
+            open_resp = await self._auth_request(
+                "POST",
+                qr.callback_url,
+                json_data={"code": code_or_url, "state": qr.state},
+                headers=_lyuap_headers(qr.login_url, json_body=True),
+                allow_qr_hosts=True,
+            )
+            try:
+                open_json = open_resp.json()
+            except ValueError:
+                open_json = None
+            open_meta = open_json.get("meta") if isinstance(open_json, dict) and isinstance(open_json.get("meta"), dict) else {}
+            open_data = open_json.get("data") if isinstance(open_json, dict) and isinstance(open_json.get("data"), dict) else None
+            if not open_meta.get("success") or not open_data:
+                self._qr_session = None
+                reason = str(open_meta.get("message") or "微信授权校验失败，请刷新二维码重试。")
+                return qr.public_dict("failed", reason)
+            if str(open_data.get("type", "")).strip() == "0":
+                self._qr_session = None
+                return qr.public_dict(
+                    "failed",
+                    "当前微信尚未绑定学校统一身份认证账号，请先在内置教务页或浏览器中用微信扫码并完成一次账号绑定。",
+                )
+            user_name = str(open_data.get("userName") or "").strip()
+            pass_word = str(open_data.get("passWord") or "").strip()
+            svc = qr.service_url or str(open_data.get("service") or "").strip() or EAMS_HOME_URL
+            if not user_name:
+                self._qr_session = None
+                return qr.public_dict("failed", "微信扫码确认成功，但统一身份认证未返回账号信息，请刷新重试。")
+            return await self._complete_lyuap_ticket_login(
+                qr,
+                user_name,
+                pass_word,
+                svc,
+                qr.login_type or "13",
+            )
+
         if qr.protocol in {"wechat_open", "wecom"} and qr.callback_url and code_or_url:
             sep = "&" if "?" in qr.callback_url else "?"
             params = {"code": code_or_url}

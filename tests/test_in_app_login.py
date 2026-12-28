@@ -1,17 +1,22 @@
 from __future__ import annotations
 
+import base64
 import hashlib
+import json
 from pathlib import Path
 import tempfile
 import unittest
+from urllib.parse import parse_qs, urlparse
 
 import httpx
 from aiohttp.test_utils import TestClient, TestServer
 
 from hnfnu_monitor.config import EAMS_HOME_URL, is_qr_provider_url, is_school_auth_url
 from hnfnu_monitor.http_client import (
+    _lyuap_rsa_encrypt,
     parse_cas_qr_status_response,
     parse_login_page,
+    parse_lyuap_scan_response,
     parse_qr_entry,
     parse_wechat_poll_response,
     parse_wecom_poll_response,
@@ -199,6 +204,304 @@ class InAppLoginAndEmbeddedModeTests(unittest.IsolatedAsyncioTestCase):
                 cancel_resp = await client.post("/api/auth/qr/cancel")
                 self.assertEqual(cancel_resp.status, 200)
                 self.assertEqual((await cancel_resp.json())["qr"]["status"], "idle")
+            finally:
+                await client.close()
+
+    def test_lyuap_entry_detection_scan_parser_and_rsa(self) -> None:
+        spa_html = (
+            '<!DOCTYPE html><html><head><title>统一身份认证平台</title>'
+            '<script src=/assets/js/wxLogin.js></script></head>'
+            '<body><div id=root></div><script src=/assets/js/app.js></script></body></html>'
+        )
+        lyuap_url = "https://sfrz.hnfnu.edu.cn/lyuapServer/login?service=https%3A%2F%2Fjwgl.hnfnu.edu.cn%3A9080%2Feams%2Fhome.action"
+        for provider in ("wechat", "app"):
+            entry = parse_qr_entry(spa_html, lyuap_url, provider)
+            self.assertEqual(entry["kind"], "lyuap_qr")
+            self.assertEqual(entry["cas_base"], "https://sfrz.hnfnu.edu.cn/lyuapServer")
+            self.assertEqual(entry["service_url"], EAMS_HOME_URL)
+
+        self.assertEqual(
+            parse_lyuap_scan_response('{"meta":{"success":false,"statusCode":500,"message":"获取不到用户信息"},"data":null}'),
+            ("waiting", {}),
+        )
+        self.assertEqual(
+            parse_lyuap_scan_response('{"meta":{"success":false,"statusCode":500,"message":"二维码已过期"},"data":null}'),
+            ("expired", {}),
+        )
+        self.assertEqual(
+            parse_lyuap_scan_response(
+                '{"meta":{"success":true,"statusCode":200,"message":"ok"},"data":{"userName":"20260001","passWord":"tok","service":"https://jwgl.hnfnu.edu.cn:9080/eams/home.action"}}'
+            ),
+            ("confirmed", {"userName": "20260001", "passWord": "tok", "service": EAMS_HOME_URL}),
+        )
+        self.assertEqual(
+            _lyuap_rsa_encrypt("lyasp1700000000000"),
+            "26ec86dc6283c51c99566b413b132259139a15010d72353aa489f6df6429cd54"
+            "a077cc3983726a631c3eaa8c1e5bd0533205c45545cee9deb85fbbcdd5db2461"
+            "9b20173f370fad100ddcbe40e8b9fb4b5ec10b52610a361e642d83fb17978948"
+            "5fa562ad5c6aa535b3ed5b6d44b8c7b556219d3c6d8353524941bc6065693d40",
+        )
+
+    async def test_lyuap_wechat_open_qr_login_end_to_end_and_unbound(self) -> None:
+        lyuap_login = (
+            "https://sfrz.hnfnu.edu.cn/lyuapServer/login"
+            "?service=https%3A%2F%2Fjwgl.hnfnu.edu.cn%3A9080%2Feams%2Fhome.action"
+        )
+        spa_html = '<!DOCTYPE html><html><head><script src=/assets/js/wxLogin.js></script></head><body><div id=root></div></body></html>'
+        poll_steps = iter([
+            "window.wx_errcode=408;window.wx_code='';",
+            "window.wx_errcode=404;window.wx_code='';",
+            "window.wx_errcode=405;window.wx_code='WX_OPEN_CODE_77';",
+        ])
+        box = {"authed": False, "saw_last_404": False, "open_login_type": "1"}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if url.startswith(EAMS_HOME_URL):
+                if "ticket=ST-LYUAP-WX-1" in url:
+                    box["authed"] = True
+                    return httpx.Response(
+                        302,
+                        request=request,
+                        headers={"Location": EAMS_HOME_URL, "Set-Cookie": "JSESSIONID=lyuap_wx_ok; Path=/"},
+                    )
+                if not box["authed"]:
+                    return httpx.Response(302, request=request, headers={"Location": lyuap_login})
+                return httpx.Response(200, request=request, text="<html><body>欢迎进入教务系统首页</body></html>")
+            if url == lyuap_login:
+                return httpx.Response(200, request=request, text=spa_html)
+            if url == "https://sfrz.hnfnu.edu.cn/lyuapServer/loginType":
+                return httpx.Response(
+                    200,
+                    request=request,
+                    json={"meta": {"success": True, "statusCode": 200}, "data": {"isApp": "1", "isWeChat": "0", "isWeChatOpenLogin": "1"}},
+                )
+            if url.startswith("https://sfrz.hnfnu.edu.cn/lyuapServer/weChat/openLoginInfo"):
+                return httpx.Response(
+                    200,
+                    request=request,
+                    json={
+                        "meta": {"success": True, "statusCode": 200},
+                        "data": {
+                            "appId": "wxdc5a6fdf17e4de05",
+                            "state": "wxOpen_login_STATE1",
+                            "redirectUrl": "https://sfrz.hnfnu.edu.cn/loginBindWXOpen",
+                        },
+                    },
+                )
+            if url.startswith("https://open.weixin.qq.com/connect/qrconnect"):
+                return httpx.Response(200, request=request, text='<img src="/connect/qrcode/WX_OPEN_UUID_1">')
+            if url == "https://open.weixin.qq.com/connect/qrcode/WX_OPEN_UUID_1":
+                return httpx.Response(200, request=request, content=TINY_PNG, headers={"Content-Type": "image/jpeg"})
+            if url.startswith("https://lp.open.weixin.qq.com/connect/l/qrconnect"):
+                if "last=404" in url:
+                    box["saw_last_404"] = True
+                return httpx.Response(200, request=request, text=next(poll_steps))
+            if url == "https://sfrz.hnfnu.edu.cn/lyuapServer/weChat/openLogin":
+                payload = json.loads(request.content.decode("utf-8"))
+                self.assertEqual(payload["code"], "WX_OPEN_CODE_77")
+                self.assertEqual(payload["state"], "wxOpen_login_STATE1")
+                if box["open_login_type"] == "0":
+                    return httpx.Response(
+                        200,
+                        request=request,
+                        json={"meta": {"success": True, "statusCode": 200}, "data": {"type": "0", "userName": None, "passWord": None, "service": EAMS_HOME_URL}},
+                    )
+                return httpx.Response(
+                    200,
+                    request=request,
+                    json={
+                        "meta": {"success": True, "statusCode": 200},
+                        "data": {"type": "1", "userName": "20260001", "passWord": "WX_ENC_TOKEN", "service": EAMS_HOME_URL},
+                    },
+                )
+            if url == "https://sfrz.hnfnu.edu.cn/lyuapServer/v1/tickets":
+                fields = {k: v[0] for k, v in parse_qs(request.content.decode("utf-8")).items()}
+                self.assertEqual(fields["username"], "20260001")
+                self.assertEqual(fields["password"], "WX_ENC_TOKEN")
+                self.assertEqual(fields["loginType"], "13")
+                self.assertEqual(fields["service"], EAMS_HOME_URL)
+                return httpx.Response(201, request=request, json={"tgt": "TGT-WX-1", "ticket": "ST-LYUAP-WX-1"})
+            if "stdElectCourse.action" in url:
+                return httpx.Response(200, request=request, text='<a href="/eams/stdElectCourse!defaultPage.action?electionProfile.id=42">选课</a>')
+            if "defaultPage.action" in url:
+                return httpx.Response(200, request=request, text=f"var takedLessonsStr=[]; var u1='{DATA_URL}'; var u2='{COUNT_URL}';")
+            if "data.action" in url:
+                return httpx.Response(200, request=request, text="var lessonJSONs=[{id:802,no:'LYWX.01',code:'LYWX',name:'联奕微信扫码课'}];")
+            if "queryStdCount.action" in url:
+                return httpx.Response(200, request=request, text="var lessonId2Counts={'802':{sc:2,lc:30}};")
+            return httpx.Response(404, request=request)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config_path = root / "courses.json"
+            config_path.write_text('{"notifications":{"desktop":false},"monitor_request_interval_seconds":0.05,"courses":[]}', encoding="utf-8")
+            app = create_app(config_path, root / "profile", root / "status.sqlite3")
+            controller: WebMonitorController = app[CONTROLLER_KEY]
+            session = await controller._ensure_session()
+            await session._client.aclose()  # type: ignore[union-attr]
+            session._client = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=False)
+
+            server = TestServer(app)
+            client = TestClient(server)
+            await client.start_server()
+            try:
+                start_resp = await client.post("/api/auth/qr/start", json={"provider": "wechat"})
+                self.assertEqual(start_resp.status, 200)
+                start_json = await start_resp.json()
+                self.assertEqual(start_json["qr"]["protocol"], "lyuap_wx_open")
+                self.assertEqual(start_json["qr"]["status"], "waiting")
+                self.assertTrue(start_json["qr"]["qr_data_url"].startswith("data:image/jpeg;base64,"))
+
+                self.assertEqual((await (await client.post("/api/auth/qr/status")).json())["qr"]["status"], "waiting")
+                self.assertEqual((await (await client.post("/api/auth/qr/status")).json())["qr"]["status"], "scanned")
+                done = await (await client.post("/api/auth/qr/status")).json()
+                self.assertTrue(box["saw_last_404"])
+                self.assertEqual(done["qr"]["status"], "confirmed")
+                self.assertTrue(done["state"]["session_ready"])
+                self.assertEqual(done["state"]["cookie_source"], "qr_wechat")
+                self.assertEqual(done["state"]["catalog"][0]["course_serial"], "LYWX.01")
+
+                # Verify unbound WeChat account (type == "0") produces clear guidance.
+                box["authed"] = False
+                box["open_login_type"] = "0"
+                poll_steps = iter(["window.wx_errcode=405;window.wx_code='WX_OPEN_CODE_77';"])
+                r2 = await client.post("/api/auth/qr/start", json={"provider": "wechat"})
+                self.assertEqual((await r2.json())["qr"]["status"], "waiting")
+                fail_res = await (await client.post("/api/auth/qr/status")).json()
+                self.assertEqual(fail_res["qr"]["status"], "failed")
+                self.assertIn("尚未绑定", fail_res["qr"]["message"])
+            finally:
+                await client.close()
+
+    async def test_lyuap_hnfnu_app_qr_login_end_to_end_and_direct_wx_fallback(self) -> None:
+        lyuap_login = (
+            "https://sfrz.hnfnu.edu.cn/lyuapServer/login"
+            "?service=https%3A%2F%2Fjwgl.hnfnu.edu.cn%3A9080%2Feams%2Fhome.action"
+        )
+        spa_html = '<!DOCTYPE html><html><head><script src=/assets/js/wxLogin.js></script></head><body><div id=root></div></body></html>'
+        qr_b64 = "data:image/png;base64," + base64.b64encode(TINY_PNG).decode("ascii")
+        app_scan_steps = iter([
+            {"meta": {"success": False, "statusCode": 500, "message": "获取不到用户信息"}, "data": None},
+            {
+                "meta": {"success": True, "statusCode": 200, "message": "ok"},
+                "data": {"userName": "20260002", "passWord": "APP_SCAN_TOKEN", "service": EAMS_HOME_URL},
+            },
+        ])
+        wx_scan_steps = iter([
+            {"meta": {"success": False, "statusCode": 500, "message": "未检测到用户登录"}, "data": None},
+            {
+                "meta": {"success": True, "statusCode": 200, "message": "ok"},
+                "data": {"userName": "20260003", "passWord": "WX_DIRECT_TOK", "service": EAMS_HOME_URL},
+            },
+        ])
+        box = {"authed": False, "ticket_calls": 0}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if url.startswith(EAMS_HOME_URL):
+                if "ticket=ST-LYUAP-APP-1" in url or "ticket=ST-LYUAP-WXDIR-1" in url:
+                    box["authed"] = True
+                    return httpx.Response(
+                        302,
+                        request=request,
+                        headers={"Location": EAMS_HOME_URL, "Set-Cookie": "JSESSIONID=lyuap_app_ok; Path=/"},
+                    )
+                if not box["authed"]:
+                    return httpx.Response(302, request=request, headers={"Location": lyuap_login})
+                return httpx.Response(200, request=request, text="<html><body>教务系统首页</body></html>")
+            if url == lyuap_login:
+                return httpx.Response(200, request=request, text=spa_html)
+            if url == "https://sfrz.hnfnu.edu.cn/lyuapServer/QrCode?cmd=getQr":
+                return httpx.Response(200, request=request, json={"uuid": "APP_UUID_LY_1", "content": qr_b64})
+            if url == "https://sfrz.hnfnu.edu.cn/lyuapServer/CheckScan":
+                fields = {k: v[0] for k, v in parse_qs(request.content.decode("utf-8")).items()}
+                self.assertEqual(fields["ticket"], "APP_UUID_LY_1")
+                return httpx.Response(200, request=request, json=next(app_scan_steps))
+            if url == "https://sfrz.hnfnu.edu.cn/lyuapServer/loginType":
+                return httpx.Response(
+                    200,
+                    request=request,
+                    json={"meta": {"success": True, "statusCode": 200}, "data": {"isApp": "1", "isWeChat": "1", "isWeChatOpenLogin": "0"}},
+                )
+            if url == "https://sfrz.hnfnu.edu.cn/lyuapServer/weChat/CreateQRcode?businessType=login&platformType=wx":
+                return httpx.Response(200, request=request, json={"uuid": "wx_login_DIR_1", "content": qr_b64})
+            if url == "https://sfrz.hnfnu.edu.cn/lyuapServer/weChat/wx/CheckScan":
+                payload = json.loads(request.content.decode("utf-8"))
+                self.assertEqual(payload["state"], "wx_login_DIR_1")
+                return httpx.Response(200, request=request, json=next(wx_scan_steps))
+            if url == "https://sfrz.hnfnu.edu.cn/lyuapServer/v1/tickets":
+                box["ticket_calls"] += 1
+                fields = {k: v[0] for k, v in parse_qs(request.content.decode("utf-8")).items()}
+                if fields["loginType"] == "4":
+                    # Simulate PEOPLEMOREACCOUNT with a single account -> auto-retry with loginType=15.
+                    return httpx.Response(
+                        200,
+                        request=request,
+                        json={
+                            "meta": {"success": True, "statusCode": 200},
+                            "data": {
+                                "code": "PEOPLEMOREACCOUNT",
+                                "data": json.dumps({"users": [{"userId": "20260002", "passWord": "APP_SINGLE_PW"}]}),
+                            },
+                        },
+                    )
+                if fields["loginType"] == "15":
+                    self.assertEqual(fields["password"], "APP_SINGLE_PW")
+                    return httpx.Response(201, request=request, json={"tgt": "TGT-APP-1", "ticket": "ST-LYUAP-APP-1"})
+                if fields["loginType"] == "3":
+                    self.assertEqual(fields["username"], "20260003")
+                    return httpx.Response(201, request=request, json={"tgt": "TGT-WXDIR-1", "ticket": "ST-LYUAP-WXDIR-1"})
+                return httpx.Response(400, request=request)
+            if "stdElectCourse.action" in url:
+                return httpx.Response(200, request=request, text='<a href="/eams/stdElectCourse!defaultPage.action?electionProfile.id=42">选课</a>')
+            if "defaultPage.action" in url:
+                return httpx.Response(200, request=request, text=f"var takedLessonsStr=[]; var u1='{DATA_URL}'; var u2='{COUNT_URL}';")
+            if "data.action" in url:
+                return httpx.Response(200, request=request, text="var lessonJSONs=[{id:902,no:'LYAPP.01',code:'LYAPP',name:'联奕APP扫码课'}];")
+            if "queryStdCount.action" in url:
+                return httpx.Response(200, request=request, text="var lessonId2Counts={'902':{sc:5,lc:40}};")
+            return httpx.Response(404, request=request)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config_path = root / "courses.json"
+            config_path.write_text('{"notifications":{"desktop":false},"monitor_request_interval_seconds":0.05,"courses":[]}', encoding="utf-8")
+            app = create_app(config_path, root / "profile", root / "status.sqlite3")
+            controller: WebMonitorController = app[CONTROLLER_KEY]
+            session = await controller._ensure_session()
+            await session._client.aclose()  # type: ignore[union-attr]
+            session._client = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=False)
+
+            server = TestServer(app)
+            client = TestClient(server)
+            await client.start_server()
+            try:
+                # 1. 第一师范 APP 扫码
+                start_resp = await client.post("/api/auth/qr/start", json={"provider": "app"})
+                self.assertEqual(start_resp.status, 200)
+                start_json = await start_resp.json()
+                self.assertEqual(start_json["qr"]["protocol"], "lyuap_app_qr")
+                self.assertEqual(start_json["qr"]["status"], "waiting")
+                self.assertEqual(start_json["qr"]["qr_data_url"], qr_b64)
+
+                self.assertEqual((await (await client.post("/api/auth/qr/status")).json())["qr"]["status"], "waiting")
+                done = await (await client.post("/api/auth/qr/status")).json()
+                self.assertEqual(done["qr"]["status"], "confirmed")
+                self.assertEqual(done["state"]["cookie_source"], "qr_app")
+                self.assertEqual(done["state"]["catalog"][0]["course_serial"], "LYAPP.01")
+                self.assertEqual(box["ticket_calls"], 2)
+
+                # 2. Direct WeChat QR fallback (isWeChat="1", isWeChatOpenLogin="0")
+                box["authed"] = False
+                start_wx = await client.post("/api/auth/qr/start", json={"provider": "wechat"})
+                wx_json = await start_wx.json()
+                self.assertEqual(wx_json["qr"]["protocol"], "lyuap_wx_qr")
+                self.assertEqual(wx_json["qr"]["status"], "waiting")
+                self.assertEqual((await (await client.post("/api/auth/qr/status")).json())["qr"]["status"], "waiting")
+                wx_done = await (await client.post("/api/auth/qr/status")).json()
+                self.assertEqual(wx_done["qr"]["status"], "confirmed")
+                self.assertEqual(wx_done["state"]["cookie_source"], "qr_wechat")
             finally:
                 await client.close()
 

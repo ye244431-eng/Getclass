@@ -1793,15 +1793,18 @@ tbody tr:hover {
 }
 .qr-side {
   flex: 1 1 260px;
+  min-width: 0;
   display: grid;
   gap: 10px;
 }
 .qr-head-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
 }
 .qr-desc {
   margin: 0;
   line-height: 1.6;
+  overflow-wrap: anywhere;
 }
