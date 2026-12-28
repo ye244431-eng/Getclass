@@ -30,7 +30,7 @@ from .config import CourseTarget, EAMS_HOME_URL, MonitorConfig, config_to_dict, 
 
 from .eams import CourseRow
 
-from .http_client import EamsHttpSession, LoginRequiredError, PUBLIC_CLOCK_URL, summarize_clock_samples
+from .http_client import CoursePageNotReadyError, EamsHttpSession, LoginRequiredError, PUBLIC_CLOCK_URL, summarize_clock_samples
 
 from .monitor import CourseMonitor
 
@@ -71,6 +71,7 @@ class WebMonitorController:
         self._notifier = Notifier(self._config.notifications)
 
         self._browser: EamsHttpSession | None = None
+        self._edge_started = False
 
         self._monitor: CourseMonitor | None = None
 
@@ -128,7 +129,21 @@ class WebMonitorController:
 
     def browser_started(self) -> bool:
 
-        return self._browser is not None
+        if self._edge_started:
+            return True
+        if self._browser is None:
+            return False
+        return bool(getattr(self._browser, "_edge_opened", False))
+
+    @property
+
+    def authenticated(self) -> bool:
+
+        if self._browser is None:
+            return False
+        if hasattr(self._browser, "authenticated"):
+            return bool(self._browser.authenticated)
+        return bool(getattr(self._browser, "_cookies_loaded", self._browser.ready))
 
     @property
 
@@ -153,6 +168,7 @@ class WebMonitorController:
             browser = await self._ensure_session()
 
             await browser.open_login_browser()
+            self._edge_started = True
 
             self._last_action = "Edge 已打开，请完成 EAMS 登录；轮询和选课使用直接 HTTP 请求。"
 
@@ -166,11 +182,37 @@ class WebMonitorController:
             if hasattr(browser, "reset_backoff"):
                 browser.reset_backoff()
 
+            synced_from_edge = False
+            discovered_note = ""
+            discovered_url = False
+
             async def _sync_and_capture() -> list[CourseRow]:
+                nonlocal synced_from_edge, discovered_note, discovered_url
                 cookie_source = getattr(browser, "_cookie_source", "")
                 cookies_loaded = getattr(browser, "_cookies_loaded", browser.ready)
                 if not cookies_loaded or cookie_source in {"", "edge"}:
                     await browser.sync_edge_cookies()
+                    synced_from_edge = True
+                if not self._config.course_list_url and hasattr(browser, "discover_election_urls"):
+                    try:
+                        discovered = await browser.discover_election_urls()
+                    except CoursePageNotReadyError as discover_err:
+                        discovered_note = str(discover_err)
+                        return []
+                    next_list = str(discovered.get("course_list_url") or "").strip()
+                    next_count = str(discovered.get("course_count_url") or "").strip()
+                    if next_list:
+                        updated = parse_config(
+                            config_to_dict(
+                                replace(
+                                    self._config,
+                                    course_list_url=next_list,
+                                    course_count_url=next_count or self._config.course_count_url,
+                                )
+                            )
+                        )
+                        self._apply_config(updated)
+                        discovered_url = True
                 rows = await browser.capture_course_page()
                 return list(rows) if rows is not None else []
 
@@ -179,9 +221,15 @@ class WebMonitorController:
             except (TimeoutError, asyncio.TimeoutError) as error:
                 raise RuntimeError("同步 EAMS 登录状态超时，请确认已连接校园网并在专用 Edge 中完成登录后重试。") from error
 
-            if rows:
+            if discovered_note:
+                prefix = "已同步 Edge 登录状态" if synced_from_edge else "当前 EAMS 登录态有效"
+                self._last_action = f"{prefix}；{discovered_note}"
+            elif rows:
                 self._set_catalog(rows)
-                self._last_action = f"已同步 EAMS 登录状态并加载 {len(self._course_catalog)} 个教学班。"
+                if discovered_url:
+                    self._last_action = f"已同步 EAMS 登录状态并自动识别选课轮次，已加载 {len(self._course_catalog)} 个教学班。"
+                else:
+                    self._last_action = f"已同步 EAMS 登录状态并加载 {len(self._course_catalog)} 个教学班。"
             else:
                 self._last_action = "EAMS HTTP 会话已连接，现在可以读取课程表或开始监控。"
             if self._monitor is not None:
@@ -207,12 +255,25 @@ class WebMonitorController:
                 session.reset_backoff()
 
             header = str(cookie_header or "").strip()
+            cookie_source = getattr(session, "_cookie_source", "")
+            cookies_loaded = getattr(session, "_cookies_loaded", False)
 
             if header:
 
                 await session.set_cookie_header(header)
 
                 source = "手动粘贴的 Cookie"
+
+            elif cookies_loaded and cookie_source not in {"", "edge"}:
+
+                source_labels = {
+                    "direct_login": "网页直登会话",
+                    "qr_wechat": "微信扫码会话",
+                    "qr_app": "第一师范 APP 扫码会话",
+                    "electron_embedded": "内置教务会话",
+                    "pasted": "已加载的手动 Cookie 会话",
+                }
+                source = source_labels.get(cookie_source, f"{cookie_source} 会话")
 
             else:
 
@@ -903,6 +964,8 @@ class WebMonitorController:
 
             "browser_started": self.browser_started,
 
+            "authenticated": self.authenticated,
+
             "session_ready": self.session_ready,
 
             "monitoring": self.monitoring,
@@ -1129,6 +1192,7 @@ class WebMonitorController:
             await self._browser.close()
 
             self._browser = None
+        self._edge_started = False
 
         await self._notifier.close()
 

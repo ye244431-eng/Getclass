@@ -36,6 +36,11 @@ class WorkbenchUiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("核实后重试", html)
                 self.assertNotIn("header-view-jump", html)
                 self.assertIn("session-quick-bar", html)
+                self.assertNotIn('data-login-tab="password"', html)
+                self.assertNotIn("login-panel-password", html)
+                self.assertIn('data-login-tab="wechat"', html)
+                self.assertIn('data-login-tab="app"', html)
+                self.assertIn('id="login-panel-qr" class="qr-login-panel"', html)
                 self.assertIn("no-store", page.headers.get("Cache-Control", ""))
 
                 css = await client.get("/workbench.css")
@@ -48,6 +53,8 @@ class WorkbenchUiTests(unittest.IsolatedAsyncioTestCase):
                 js_text = await js.text()
                 self.assertIn("/api/system/metrics", js_text)
                 self.assertIn("AbortController", js_text)
+                self.assertIn("已登录 · 待选课地址", js_text)
+                self.assertIn("canSyncSession", js_text)
                 self.assertNotIn("header-view-jump", js_text)
                 self.assertIn("no-store", js.headers.get("Cache-Control", ""))
 

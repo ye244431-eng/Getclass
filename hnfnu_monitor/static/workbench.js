@@ -742,6 +742,16 @@ function renderDiagnostics(s) {
   ).join('') || '<span class="subtle">暂无提交记录</span>');
 }
 
+function cookieSourceLabel(source) {
+  if (source === 'pasted') return '手动 Cookie 会话';
+  if (source === 'direct_login') return '网页直登会话';
+  if (source === 'qr_wechat') return '微信扫码会话';
+  if (source === 'qr_app') return '第一师范 APP 扫码会话';
+  if (source === 'electron_embedded') return '内置教务会话';
+  if (source === 'edge') return 'Edge 同步会话';
+  return 'EAMS 会话';
+}
+
 function renderState(s, isLive = true) {
   renderDiagnostics(s);
   state = s;
@@ -763,21 +773,39 @@ function renderState(s, isLive = true) {
     conn.className = 'status-chip';
   }
 
-  const sessText = s.session_ready ? 'EAMS 已连接' : s.browser_started ? '等待完成登录' : '未连接 EAMS';
+  const isAuthenticated = Boolean(s.authenticated || s.session_ready);
+  const canSyncSession = Boolean(desktopBridge || s.browser_started || isAuthenticated);
+  const sessText = s.session_ready
+    ? 'EAMS 已连接'
+    : isAuthenticated
+      ? '已登录 · 待选课地址'
+      : s.browser_started
+        ? '等待完成登录'
+        : '未连接 EAMS';
   $('header-session-text').textContent = sessText;
-  $('header-session-dot').className = `dot ${s.session_ready ? 'ok' : s.browser_started ? 'warn' : 'err'}`;
+  $('header-session-dot').className = `dot ${s.session_ready ? 'ok' : (isAuthenticated || s.browser_started) ? 'warn' : 'err'}`;
 
   // Top yellow warning banner (matches reference screenshot when session not ready)
   const topBanner = $('top-banner');
   if (!s.session_ready) {
     topBanner.hidden = false;
-    $('banner-title').textContent = s.browser_started
-      ? 'Edge 已打开但 EAMS HTTP 会话尚未就绪'
-      : '当前 EAMS 会话未连接，请前往会话页完成登录并连接';
-    $('banner-detail').textContent = s.config?.course_list_url
-      ? '已配置课程列表地址，可直接同步登录状态或重新连接'
-      : '尚未配置 course_list_url，请先打开 EAMS 并粘贴课程列表地址';
-    $('banner-secondary').disabled = desktopBridge ? false : (!s.browser_started || !s.config?.course_list_url);
+    if (isAuthenticated) {
+      $('banner-title').textContent = 'EAMS 已登录，但尚未获取选课轮次地址';
+      $('banner-detail').textContent = s.config?.course_list_url
+        ? '已配置课程列表地址，可直接点击「同步登录状态」或「连接会话」加载课程表'
+        : '尚未获取 course_list_url（可能尚未到选课开放时间），开放后可点击「同步登录状态」或「自动识别轮次 URL」';
+    } else if (s.browser_started) {
+      $('banner-title').textContent = 'Edge 已打开但 EAMS HTTP 会话尚未就绪';
+      $('banner-detail').textContent = s.config?.course_list_url
+        ? '已配置课程列表地址，在 Edge 完成登录后可直接点击「同步登录状态」'
+        : '在 Edge 中完成登录后，点击「同步登录状态」即可同步 Cookie 并自动识别选课轮次';
+    } else {
+      $('banner-title').textContent = '当前 EAMS 会话未连接，请前往会话页完成登录并连接';
+      $('banner-detail').textContent = s.config?.course_list_url
+        ? '已配置课程列表地址，可直接在会话页扫码登录或打开 EAMS 同步登录状态'
+        : '可直接在会话页微信或第一师范 APP 扫码登录，或打开 EAMS 后同步登录状态';
+    }
+    $('banner-secondary').disabled = !canSyncSession;
   } else {
     topBanner.hidden = true;
   }
@@ -798,20 +826,20 @@ function renderState(s, isLive = true) {
   // Overview Summary 4-cards
   const modeText = s.snatching ? '蹲课中' : s.monitoring ? '仅监控空位' : s.scheduled_start_at ? '等待定时蹲课' : '已停止';
   const modeCls = s.snatching ? 'OPEN' : s.monitoring ? 'SELECTION_PENDING' : s.scheduled_start_at ? 'FULL' : 'UNKNOWN';
-  $('browser-state').textContent = s.session_ready ? '已连接' : s.browser_started ? '等待登录' : '未启动';
+  $('browser-state').textContent = s.session_ready
+    ? '已连接'
+    : isAuthenticated
+      ? '已登录'
+      : s.browser_started
+        ? '等待登录'
+        : '未启动';
   $('browser-sub').textContent = s.session_ready
-    ? (s.cookie_source === 'pasted'
-        ? '手动 Cookie 会话'
-        : s.cookie_source === 'direct_login'
-          ? '网页直登会话'
-          : s.cookie_source === 'qr_wechat'
-            ? '微信扫码会话'
-            : s.cookie_source === 'qr_app'
-              ? '第一师范 APP 扫码会话'
-              : s.cookie_source === 'electron_embedded'
-                ? '内置教务会话'
-                : 'Edge 同步会话')
-    : '点击前往会话页连接';
+    ? cookieSourceLabel(s.cookie_source)
+    : isAuthenticated
+      ? `${cookieSourceLabel(s.cookie_source)} · 待配置选课地址`
+      : s.browser_started
+        ? '请在 Edge 完成登录后同步'
+        : '点击前往会话页连接';
   $('target-count').textContent = String(enabledCount);
   $('monitor-state').textContent = modeText;
   $('schedule-count').textContent = s.scheduled_start_at ? '1' : '0';
@@ -835,10 +863,14 @@ function renderState(s, isLive = true) {
   $('kpi-req-foot').textContent = `最近 1 分钟 ${reqMetrics.requests_last_minute || 0} 次 · 限流 ${reqMetrics['429_count'] || 0} 次`;
 
   // Session page status card
-  $('session-status-pill').textContent = s.session_ready ? '已连接' : '未连接';
-  $('session-status-pill').className = `pill ${s.session_ready ? 'OPEN' : 'FULL'}`;
+  if ($('direct-login-badge')) {
+    $('direct-login-badge').textContent = isAuthenticated ? '已登录' : '未登录';
+    $('direct-login-badge').className = `pill ${isAuthenticated ? 'OPEN' : 'UNKNOWN'}`;
+  }
+  $('session-status-pill').textContent = s.session_ready ? '已连接' : isAuthenticated ? '已登录 · 待选课地址' : '未连接';
+  $('session-status-pill').className = `pill ${s.session_ready ? 'OPEN' : isAuthenticated ? 'SELECTION_PENDING' : 'FULL'}`;
   $('sess-browser').textContent = s.browser_started ? '已启动' : '未启动';
-  $('sess-ready').textContent = s.session_ready ? '已就绪' : '未就绪';
+  $('sess-ready').textContent = s.session_ready ? '已就绪' : isAuthenticated ? '已登录（待配置选课地址）' : '未就绪';
   $('sess-source').textContent = s.cookie_source || '-';
   $('sess-preflight').textContent = preflight.ready ? '已就绪' : preflight.checked_at ? '未通过' : '未执行';
   $('sess-preflight-detail').textContent = preflight.detail === 'No scheduled preflight has run.'
@@ -856,7 +888,7 @@ function renderState(s, isLive = true) {
   const canStartMonitor = Boolean(s.session_ready && !(s.monitoring && !s.snatching));
   const canStartSnatch = Boolean(s.session_ready && !s.snatching);
   const canStop = Boolean(s.monitoring);
-  $('capture-page').disabled = desktopBridge ? false : (!s.browser_started || !s.config?.course_list_url);
+  $('capture-page').disabled = !canSyncSession;
   $('refresh-catalog').disabled = !canCheck;
   $('check').disabled = !canCheck;
   $('ov-check').disabled = !canCheck;
@@ -1308,124 +1340,8 @@ $('task-stop-monitor').addEventListener('click', handleStopMonitor);
 $('refresh-catalog').addEventListener('click', (e) => runRequest('/api/catalog/refresh', 'POST', null, e.currentTarget));
 $('ack-alerts').addEventListener('click', (e) => runRequest('/api/alerts/acknowledge', 'POST', null, e.currentTarget));
 
-// Direct in-WebUI EAMS/CAS login controls
-function renderDirectLoginInfo(info) {
-  if (!info) return;
-  const badge = $('direct-login-badge');
-  const hint = $('direct-login-hint');
-  const capWrap = $('direct-captcha-wrap');
-  const capImg = $('direct-captcha-img');
-  if (info.authenticated) {
-    badge.textContent = '已登录';
-    badge.className = 'pill OPEN';
-    hint.textContent = info.message || '当前会话已处于登录状态，可直接自动识别轮次并加载课程表。';
-    capWrap.hidden = true;
-    return;
-  }
-  badge.textContent = info.auth_kind === 'cas' ? '统一身份认证 (CAS)' : 'EAMS 登录就绪';
-  badge.className = 'pill SELECTION_PENDING';
-  if (info.unsupported_reason) {
-    hint.textContent = info.unsupported_reason;
-  } else if (info.message) {
-    hint.textContent = info.message;
-  } else {
-    hint.textContent = info.captcha_required
-      ? '请输入学号、密码与图形验证码，然后点击「登录并自动连接」。'
-      : '请输入学号与密码，然后点击「登录并自动连接」（免开外部浏览器）。';
-  }
-  if (info.captcha_required && info.captcha_data_url) {
-    capImg.src = info.captcha_data_url;
-    capWrap.hidden = false;
-  } else if (info.captcha_required) {
-    capWrap.hidden = false;
-  } else {
-    capWrap.hidden = true;
-  }
-}
-
-async function initDirectLogin(trigger = null) {
-  const payload = await runRequest('/api/auth/login/init', 'POST', {}, trigger);
-  if (payload?.login) renderDirectLoginInfo(payload.login);
-}
-
-async function refreshDirectCaptcha(trigger = null) {
-  const btn = trigger instanceof Element ? trigger.closest('button') : null;
-  if (btn) btn.classList.add('busy');
-  try {
-    const payload = await fetchJson('/api/auth/login/captcha', { method: 'POST', timeoutMs: 15000 });
-    if (payload?.login) renderDirectLoginInfo(payload.login);
-  } catch (error) {
-    showNotice(error.message, true);
-  } finally {
-    if (btn) btn.classList.remove('busy');
-  }
-}
-
-async function submitDirectLogin(trigger = null) {
-  const username = $('direct-username').value.trim();
-  const password = $('direct-password').value;
-  const captcha = $('direct-captcha').value.trim();
-  if (!username || !password) {
-    showNotice('请填写学号和密码', true);
-    return;
-  }
-  const btn = trigger instanceof Element ? trigger.closest('button') : null;
-  if (btn && btn.classList.contains('busy')) return;
-  if (btn) {
-    btn.classList.add('busy');
-    btn.setAttribute('aria-busy', 'true');
-  }
-  try {
-    const controller = typeof AbortController === 'function' ? new AbortController() : null;
-    let timedOut = false;
-    const timer = controller ? setTimeout(() => { timedOut = true; controller.abort(); }, 30000) : null;
-    let response;
-    try {
-      response = await fetch('/api/auth/login/submit', {
-        method: 'POST',
-        cache: 'no-store',
-        signal: controller ? controller.signal : undefined,
-        headers: { 'Content-Type': 'application/json', ...authHeaders() },
-        body: JSON.stringify({ username, password, captcha, auto_discover: true }),
-      });
-    } catch (netErr) {
-      if (timedOut || netErr?.name === 'AbortError') {
-        throw Error('登录请求超时，请检查校园网 / VPN 连接后重试');
-      }
-      const conn = $('connection');
-      if (conn) {
-        conn.textContent = '服务离线';
-        conn.className = 'status-chip offline';
-      }
-      throw Error('无法连接本地后端服务（服务未启动或已退出），请先启动 python main.py web 后重试');
-    } finally {
-      if (timer) clearTimeout(timer);
-    }
-    const payload = await response.json().catch(() => ({}));
-    $('direct-password').value = '';
-    $('direct-captcha').value = '';
-    if (payload?.login) renderDirectLoginInfo(payload.login);
-    if (!response.ok) {
-      showNotice(payload?.error || `登录失败（${response.status}）`, true);
-      return;
-    }
-    if (payload.state) renderState(mergeState(state, payload.state));
-    else await refreshState();
-    applyDiscovered(payload.discovered, true);
-    showNotice(payload.message || '网页直登成功', false);
-  } catch (error) {
-    $('direct-password').value = '';
-    showNotice(error.message || '登录请求失败', true);
-  } finally {
-    if (btn) {
-      btn.classList.remove('busy');
-      btn.removeAttribute('aria-busy');
-    }
-  }
-}
-
 // QR Code Login (WeChat & HNFNU App)
-let activeLoginTab = 'password';
+let activeLoginTab = 'wechat';
 let qrPollTimer = null;
 let qrPollingBusy = false;
 let qrPollErrors = 0;
@@ -1490,28 +1406,24 @@ function renderQrState(qr) {
 }
 
 function switchLoginTab(tab) {
-  activeLoginTab = tab;
+  const normalized = tab === 'app' ? 'app' : 'wechat';
+  activeLoginTab = normalized;
   document.querySelectorAll('[data-login-tab]').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.loginTab === tab);
+    btn.classList.toggle('active', btn.dataset.loginTab === normalized);
   });
-  const isPassword = tab === 'password';
-  if ($('login-panel-password')) $('login-panel-password').hidden = !isPassword;
-  if ($('login-panel-qr')) $('login-panel-qr').hidden = isPassword;
   stopQrPolling();
-  if (!isPassword) {
-    const isWechat = tab === 'wechat';
-    $('qr-provider-title').textContent = isWechat ? '微信扫码登录' : '第一师范 APP 扫码登录';
-    renderQrState({
-      status: 'idle',
-      message: isWechat
-        ? '点击「获取 / 刷新二维码」，用微信扫一扫确认后自动接管 EAMS 会话。'
-        : '点击「获取 / 刷新二维码」，用「第一师范」APP 扫一扫确认后自动接管 EAMS 会话。',
-    });
-  }
+  const isWechat = normalized === 'wechat';
+  $('qr-provider-title').textContent = isWechat ? '微信扫码登录' : '第一师范 APP 扫码登录';
+  renderQrState({
+    status: 'idle',
+    message: isWechat
+      ? '点击「获取 / 刷新二维码」，用微信扫一扫确认后自动接管 EAMS 会话。'
+      : '点击「获取 / 刷新二维码」，用「第一师范」APP 扫一扫确认后自动接管 EAMS 会话。',
+  });
 }
 
 async function pollQrOnce() {
-  if (qrPollingBusy || activeLoginTab === 'password') return;
+  if (qrPollingBusy) return;
   const gen = qrGeneration;
   qrPollingBusy = true;
   try {
@@ -1522,6 +1434,9 @@ async function pollQrOnce() {
     renderQrState(qr);
     if (qr?.status === 'confirmed' && qr.authenticated) {
       stopQrPolling();
+      if (payload.message && $('qr-status-text')) {
+        $('qr-status-text').textContent = payload.message;
+      }
       if (payload.state) renderState(mergeState(state, payload.state));
       else await refreshState();
       applyDiscovered(payload.discovered, true);
@@ -1566,6 +1481,9 @@ async function startQrLogin(trigger = null) {
   }
   renderQrState(payload.qr);
   if (payload.qr.authenticated) {
+    if (payload.message && $('qr-status-text')) {
+      $('qr-status-text').textContent = payload.message;
+    }
     applyDiscovered(payload.discovered, true);
     return;
   }
@@ -1592,26 +1510,7 @@ if ($('qr-cancel-btn')) {
 if ($('qr-embedded-btn')) {
   $('qr-embedded-btn').addEventListener('click', () => openEmbeddedEamsView());
 }
-
-if ($('direct-login-init')) {
-  $('direct-login-init').addEventListener('click', (e) => initDirectLogin(e.currentTarget));
-}
-if ($('direct-captcha-refresh')) {
-  $('direct-captcha-refresh').addEventListener('click', (e) => refreshDirectCaptcha(e.currentTarget));
-}
-if ($('direct-login-submit')) {
-  $('direct-login-submit').addEventListener('click', (e) => submitDirectLogin(e.currentTarget));
-}
-if ($('direct-password')) {
-  $('direct-password').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') submitDirectLogin($('direct-login-submit'));
-  });
-}
-if ($('direct-captcha')) {
-  $('direct-captcha').addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') submitDirectLogin($('direct-login-submit'));
-  });
-}
+switchLoginTab('wechat');
 
 // Electron desktop embedded EAMS controls
 async function syncDesktopEmbeddedSession(trigger = null) {

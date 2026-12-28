@@ -718,6 +718,100 @@ class InAppLoginAndEmbeddedModeTests(unittest.IsolatedAsyncioTestCase):
             finally:
                 await client.close()
 
+    async def test_authenticated_without_open_round_distinguishes_state_and_allows_sync_and_connect(self) -> None:
+        round_state = {"open": False}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if "stdElectCourse.action" in url or "stdElectCourse!index.action" in url:
+                if round_state["open"]:
+                    return httpx.Response(
+                        200,
+                        request=request,
+                        text='<a href="/eams/stdElectCourse!defaultPage.action?electionProfile.id=42">进入选课</a>',
+                    )
+                return httpx.Response(200, request=request, text="<html><body>暂无开放选课轮次</body></html>")
+            if "defaultPage.action" in url:
+                return httpx.Response(
+                    200,
+                    request=request,
+                    text=(
+                        f'<script src="{DATA_URL}"></script>'
+                        f'<script>var u="{COUNT_URL}"; var takedLessonsStr=[];</script>'
+                    ),
+                )
+            if "data.action" in url:
+                return httpx.Response(200, request=request, text="var lessonJSONs=[{id:801,no:'CS303.01',code:'CS303',name:'操作系统'}];")
+            if "queryStdCount.action" in url:
+                return httpx.Response(200, request=request, text="var lessonId2Counts={'801':{sc:12,lc:45}};")
+            return httpx.Response(404, request=request)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config_path = root / "courses.json"
+            config_path.write_text('{"notifications":{"desktop":false},"courses":[]}', encoding="utf-8")
+            app = create_app(config_path, root / "profile", root / "status.sqlite3")
+            controller: WebMonitorController = app[CONTROLLER_KEY]
+            session = await controller._ensure_session()
+            await session._client.aclose()  # type: ignore[union-attr]
+            session._client = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=False)
+            await session.set_cookie_header("JSESSIONID=qr_cookie_ok", source="qr_wechat")
+
+            edge_sync_calls = 0
+
+            async def fail_if_edge_synced() -> int:
+                nonlocal edge_sync_calls
+                edge_sync_calls += 1
+                raise AssertionError("Should not overwrite qr_wechat session with Edge cookies")
+
+            session.sync_edge_cookies = fail_if_edge_synced  # type: ignore[method-assign]
+
+            server = TestServer(app)
+            client = TestClient(server)
+            await client.start_server()
+            try:
+                # QR login succeeded without opening Edge and without an open election round.
+                st_resp = await client.get("/api/state")
+                self.assertEqual(st_resp.status, 200)
+                st = await st_resp.json()
+                self.assertTrue(st["authenticated"])
+                self.assertFalse(st["session_ready"])
+                self.assertFalse(st["browser_started"])
+                self.assertEqual(st["cookie_source"], "qr_wechat")
+
+                # Clicking "同步登录状态" before election opens succeeds cleanly and keeps qr_wechat cookies.
+                cap1 = await client.post("/api/course-page/capture")
+                self.assertEqual(cap1.status, 200)
+                cap1_data = await cap1.json()
+                self.assertIn("当前 EAMS 登录态有效", cap1_data["message"])
+                self.assertTrue(cap1_data["state"]["authenticated"])
+                self.assertFalse(cap1_data["state"]["session_ready"])
+                self.assertEqual(edge_sync_calls, 0)
+
+                # Once an election round opens, clicking "同步登录状态" auto-discovers URLs and connects.
+                round_state["open"] = True
+                cap2 = await client.post("/api/course-page/capture")
+                self.assertEqual(cap2.status, 200)
+                cap2_data = await cap2.json()
+                self.assertTrue(cap2_data["state"]["authenticated"])
+                self.assertTrue(cap2_data["state"]["session_ready"])
+                self.assertEqual(cap2_data["state"]["config"]["course_list_url"], DATA_URL)
+                self.assertEqual(cap2_data["state"]["catalog"][0]["course_serial"], "CS303.01")
+                self.assertEqual(edge_sync_calls, 0)
+
+                # Clicking "连接会话" with blank Cookie input reuses existing qr_wechat session instead of Edge sync.
+                conn = await client.post(
+                    "/api/http/connect",
+                    json={"course_list_url": DATA_URL, "course_count_url": COUNT_URL, "cookie_header": ""},
+                )
+                self.assertEqual(conn.status, 200)
+                conn_data = await conn.json()
+                self.assertIn("微信扫码会话", conn_data["message"])
+                self.assertTrue(conn_data["state"]["session_ready"])
+                self.assertEqual(edge_sync_calls, 0)
+            finally:
+                await client.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1706,41 +1706,7 @@ tbody tr:hover {
 .swatch-inter { background: rgba(21, 108, 84, 0.2); border: 1px solid #156c54; }
 .swatch-est { background: #d9a441; }
 
-/* Direct in-WebUI login & Electron embedded EAMS view */
-.direct-login-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 12px;
-  margin-bottom: 12px;
-}
-.direct-login-footer {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-}
-.captcha-inline {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-}
-.captcha-img-btn {
-  padding: 0;
-  border: 1px solid var(--border-strong);
-  border-radius: 8px;
-  background: var(--surface);
-  overflow: hidden;
-  cursor: pointer;
-  flex-shrink: 0;
-  height: 38px;
-}
-.captcha-img {
-  display: block;
-  height: 36px;
-  min-width: 92px;
-  object-fit: contain;
-}
+/* Electron embedded EAMS view */
 .eams-embed-stage {
   width: 100%;
   height: calc(100vh - 230px);

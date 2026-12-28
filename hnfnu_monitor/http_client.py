@@ -487,7 +487,7 @@ def _describe_lyuap_ticket_error(code: str, detail: str = "") -> str:
         "PENDINGACTIVATE": "该校园账号尚未激活，请先在浏览器完成账号激活。",
         "NOREGISTER": "当前账号尚未开通教务系统访问权限，请联系管理员。",
         "NOAUTHORIZATION": "当前账号无权访问教务系统，请确认账号权限。",
-        "PEOPLEMOREACCOUNT": "检测到该扫码账号关联了多个校园身份，请使用内置教务页或账号密码登录并选择对应身份。",
+        "PEOPLEMOREACCOUNT": "检测到该扫码账号关联了多个校园身份，请使用内置教务页或专用浏览器登录并选择对应身份。",
     }
     if upper in mapping:
         return mapping[upper]
@@ -1615,6 +1615,7 @@ class EamsHttpSession:
         self.selected_list_known = False
         self._cookies_loaded = False
         self._cookie_source = ""
+        self._edge_opened = False
         self._lock = asyncio.Lock()
         self._scheduler = RequestScheduler(self._effective_request_interval(config), config.max_requests_per_minute)
         self._actions_at = 0.0
@@ -1650,6 +1651,10 @@ class EamsHttpSession:
         self._login_challenge: LoginChallenge | None = None
         self._login_captcha_data_url: str = ""
         self._qr_session: QrLoginSession | None = None
+
+    @property
+    def authenticated(self) -> bool:
+        return self._client is not None and self._cookies_loaded
 
     @property
     def ready(self) -> bool:
@@ -1757,6 +1762,7 @@ class EamsHttpSession:
                 EAMS_HOME_URL,
             ]
         )
+        self._edge_opened = True
 
     async def set_cookie_header(self, value: str, source: str = "pasted") -> None:
         await self.start()
@@ -2296,7 +2302,7 @@ class EamsHttpSession:
             "fallback_embedded": True,
             "login_url": page_url,
             "qr_data_url": "",
-            "message": f"当前登录页（{urlparse(page_url).hostname or page_url}）未暴露可直接代理的{label}二维码接口；桌面版可直接点击「在内置教务页扫码」，或使用上方账号密码登录。",
+            "message": f"当前登录页（{urlparse(page_url).hostname or page_url}）未暴露可直接代理的{label}二维码接口；桌面版可直接点击「在内置教务页扫码」，或使用下方浏览器登录并同步状态。",
         }
 
     async def _complete_lyuap_ticket_login(
@@ -2851,13 +2857,15 @@ class EamsHttpSession:
             response = await self._request("GET", index_url, priority=1, timeout=poll_timeout)
             text = _response_text(response)
             if _looks_like_login(str(response.url), text):
-                raise LoginRequiredError("EAMS 登录状态已失效，请先在专用 Edge 中完成登录后再自动识别。")
+                self._cookies_loaded = False
+                raise LoginRequiredError("EAMS 登录状态已失效，请重新登录后再自动识别。")
             profiles = parse_election_profiles(response.content, str(response.url))
             if not profiles:
                 index_alt = f"https://{SCHOOL_HOST}:9080{ELECT_COURSE_PATH}!index.action"
                 alt_resp = await self._request("GET", index_alt, priority=1, timeout=poll_timeout)
                 if _looks_like_login(str(alt_resp.url), _response_text(alt_resp)):
-                    raise LoginRequiredError("EAMS 登录状态已失效，请先在专用 Edge 中完成登录后再自动识别。")
+                    self._cookies_loaded = False
+                    raise LoginRequiredError("EAMS 登录状态已失效，请重新登录后再自动识别。")
                 profiles = parse_election_profiles(alt_resp.content, str(alt_resp.url))
             if not profiles:
                 raise CoursePageNotReadyError("当前未在 EAMS 选课入口页面发现开放的选课轮次，请确认是否已到选课开放时间。")
@@ -2866,6 +2874,7 @@ class EamsHttpSession:
 
         page_resp = await self._request("GET", default_page_url, priority=1, timeout=poll_timeout)
         if _looks_like_login(str(page_resp.url), _response_text(page_resp)):
+            self._cookies_loaded = False
             raise LoginRequiredError("EAMS 登录状态已失效，请重新登录后再试。")
         endpoints = parse_election_endpoints(page_resp.content, str(page_resp.url))
         selected_serials, definitive = parse_selected_course_serials(page_resp.content)

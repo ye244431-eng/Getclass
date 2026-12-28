@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>hnfnu-monitor · EAMS 选课工作台</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23156c54'/%3E%3Cpath d='M8 16l5 5 11-11' fill='none' stroke='white' stroke-width='3'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/workbench.css?v=20261224-1">
+  <link rel="stylesheet" href="/workbench.css?v=20261228-1">
 </head>
 <body>
   <!-- Sticky Top Header Bar -->
@@ -356,44 +356,14 @@
               <div class="login-card-title-row">
                 <h3 class="card-title">网页内直接登录 EAMS（免开外部浏览器）</h3>
                 <div class="segmented" role="tablist" aria-label="登录方式切换">
-                  <button class="seg-btn active" data-login-tab="password" type="button">账号密码</button>
-                  <button class="seg-btn" data-login-tab="wechat" type="button">微信扫码</button>
+                  <button class="seg-btn active" data-login-tab="wechat" type="button">微信扫码</button>
                   <button class="seg-btn" data-login-tab="app" type="button">第一师范 APP 扫码</button>
                 </div>
               </div>
-              <span id="direct-login-badge" class="pill UNKNOWN">未获取登录页</span>
+              <span id="direct-login-badge" class="pill UNKNOWN">未登录</span>
             </div>
             <div class="card-body">
-              <div id="login-panel-password">
-                <div class="direct-login-grid">
-                  <label class="field">
-                    <span class="field-label">学号</span>
-                    <input id="direct-username" type="text" autocomplete="username" placeholder="请输入教务系统学号">
-                  </label>
-                  <label class="field">
-                    <span class="field-label">密码（仅内存提交，绝不落盘）</span>
-                    <input id="direct-password" type="password" autocomplete="current-password" placeholder="请输入教务系统密码">
-                  </label>
-                  <div id="direct-captcha-wrap" class="field" hidden>
-                    <span class="field-label">图形验证码（点击图片可刷新）</span>
-                    <div class="captcha-inline">
-                      <input id="direct-captcha" type="text" autocomplete="off" placeholder="输入验证码">
-                      <button id="direct-captcha-refresh" class="captcha-img-btn" type="button" title="点击刷新验证码">
-                        <img id="direct-captcha-img" class="captcha-img" alt="登录验证码">
-                      </button>
-                    </div>
-                  </div>
-                </div>
-                <div class="direct-login-footer">
-                  <span id="direct-login-hint" class="subtle">点击「登录并自动连接」将直接完成登录、自动识别开放选课轮次并加载课程表，无需打开外部浏览器。</span>
-                  <div class="page-actions">
-                    <button id="direct-login-init" class="btn" type="button">检测登录页 / 验证码</button>
-                    <button id="direct-login-submit" class="btn btn-primary" type="button">登录并自动连接</button>
-                  </div>
-                </div>
-              </div>
-
-              <div id="login-panel-qr" class="qr-login-panel" hidden>
+              <div id="login-panel-qr" class="qr-login-panel">
                 <div class="qr-stage">
                   <div id="qr-img-placeholder" class="qr-placeholder">点击右侧按钮获取扫码登录二维码</div>
                   <img id="qr-login-img" class="qr-code-img" alt="扫码登录二维码" hidden>
@@ -403,7 +373,7 @@
                     <strong id="qr-provider-title">微信扫码登录</strong>
                     <span id="qr-status-pill" class="pill UNKNOWN">待获取</span>
                   </div>
-                  <p id="qr-status-text" class="subtle qr-desc">点击下方按钮拉取官方登录二维码；使用手机扫码并确认后，工作台将自动接管 EAMS 会话并加载课程表。</p>
+                  <p id="qr-status-text" class="subtle qr-desc">点击「获取 / 刷新二维码」，用微信扫一扫确认后自动接管 EAMS 会话。</p>
                   <div class="page-actions">
                     <button id="qr-start-btn" class="btn btn-primary" type="button">获取 / 刷新二维码</button>
                     <button id="qr-cancel-btn" class="btn" type="button" disabled>取消扫码</button>
@@ -448,8 +418,8 @@
                     <input id="eams-count-url" type="url" autocomplete="off" placeholder="https://jwgl.hnfnu.edu.cn:9080/eams/stdElectCourse!queryStdCount.action?...">
                   </label>
                   <label class="field">
-                    <span class="field-label">Cookie（仅保存在进程内存，留空则自动同步 Edge）</span>
-                    <input id="eams-cookie" type="password" autocomplete="off" placeholder="可留空并同步 Edge 登录态，或粘贴 Cookie 请求头">
+                    <span class="field-label">Cookie（仅保存在进程内存，留空则复用已登录会话或同步 Edge）</span>
+                    <input id="eams-cookie" type="password" autocomplete="off" placeholder="留空将优先复用网页/扫码登录态，或同步 Edge Cookie">
                   </label>
                   <label id="discover-profile-wrap" class="field" hidden>
                     <span class="field-label">已发现选课轮次（切换自动填入对应地址）</span>
@@ -969,6 +939,6 @@
     </main>
   </div>
 
-  <script src="/workbench.js?v=20261224-1" defer></script>
+  <script src="/workbench.js?v=20261228-1" defer></script>
 </body>
 </html>
