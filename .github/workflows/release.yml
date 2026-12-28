@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version (e.g. 1.0.3)"
+        description: "Release version (e.g. 0.1.3)"
         required: false
-        default: "1.0.3"
+        default: "0.1.3"
       platforms:
         description: "Target platforms to build"
         required: false
@@ -23,7 +23,7 @@ on:
           - linux
           - windows
       upload_to_tag:
-        description: "Existing release tag to attach built assets to (e.g. v1.0.0; leave empty to only upload workflow artifacts)"
+        description: "Existing release tag to attach built assets to (e.g. v0.1.0; leave empty to only upload workflow artifacts)"
         required: false
         default: ""
 
@@ -141,7 +141,7 @@ jobs:
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             VER="${GITHUB_REF_NAME#v}"
           else
-            VER="${{ inputs.version || '1.0.3' }}"
+            VER="${{ inputs.version || '0.1.3' }}"
           fi
           echo "version=$VER" >> "$GITHUB_OUTPUT"
 

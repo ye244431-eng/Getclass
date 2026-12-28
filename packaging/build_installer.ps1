@@ -1,6 +1,6 @@
 ﻿param(
     [string]$OutputDir = "",
-    [string]$AppVersion = "1.0.3",
+    [string]$AppVersion = "0.1.3",
     [switch]$SkipElectron
 )
 

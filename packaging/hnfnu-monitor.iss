@@ -11,7 +11,7 @@
   #define InstallSubDir "hnfnu-monitor"
 #endif
 #ifndef AppVersion
-  #define AppVersion "1.0.3"
+  #define AppVersion "0.1.3"
 #endif
 #ifndef ExeName
   #define ExeName "hnfnu-monitor.exe"

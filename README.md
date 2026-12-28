@@ -160,7 +160,7 @@ python main.py --host 127.0.0.1 --port 8765 --open-browser
 
 - **Windows 本地一键打包**（PyInstaller + Electron + Inno Setup + `SHA256SUMS.txt`）：
   ```powershell
-  .\packaging\build_installer.ps1 -AppVersion 1.0.0
+  .\packaging\build_installer.ps1 -AppVersion 0.1.3
   ```
 - **macOS / Linux 打包脚本**：分别由 `packaging/package_macos.sh`（生成 `.dmg` / `.zip` / 核心 `.tar.gz` 并执行 ad-hoc 签名）与 `packaging/package_linux.sh`（生成 `.deb` / Electron `.tar.gz` / 核心 `.tar.gz`）完成。
 - **GitHub Actions 多平台发布**（`.github/workflows/release.yml`）：推送 `v*` 标签或通过 `workflow_dispatch` 手动触发时，自动执行单元测试并构建 Windows / macOS / Linux（`amd64` + `arm64`）全平台产物与 `SHA256SUMS.txt` 并发布至 GitHub Release。
