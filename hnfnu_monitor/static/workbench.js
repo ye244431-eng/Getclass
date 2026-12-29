@@ -766,6 +766,7 @@ function renderUserProfile(s) {
   const major = String(profile?.major || '').trim();
   const gradeRaw = String(profile?.grade || '').trim();
   const grade = gradeRaw ? (gradeRaw.endsWith('级') ? gradeRaw : `${gradeRaw}级`) : '';
+  const extra = [major, grade].filter(Boolean).join(' · ');
 
   card.classList.toggle('authenticated', isAuthenticated);
   const refreshBtn = $('refresh-profile-btn');
@@ -788,10 +789,10 @@ function renderUserProfile(s) {
   }
   if (sub) {
     if (!isAuthenticated) {
-      sub.textContent = '扫码登录后自动读取姓名、学号、学院与班级';
+      sub.textContent = '扫码登录后自动读取姓名、学号、学院、班级与专业/年级';
     } else if (name && studentId && college && className) {
       sub.textContent = `${cookieSourceLabel(s.cookie_source)} · 已同步学籍信息`;
-    } else if (name || studentId || college || className) {
+    } else if (name || studentId || college || className || extra) {
       sub.textContent = `${cookieSourceLabel(s.cookie_source)} · 可点击右侧按钮刷新完整信息`;
     } else {
       sub.textContent = `${cookieSourceLabel(s.cookie_source)} · 暂未获取到学籍信息，可点击刷新`;
@@ -813,18 +814,11 @@ function renderUserProfile(s) {
   setField('qr-user-id', studentId, '未获取到', '-');
   setField('qr-user-college', college, '未获取到', '-');
   setField('qr-user-class', className, '未获取到', '-');
+  setField('qr-user-extra', extra, '未获取到', '-');
 
   const extraRow = $('qr-user-extra-row');
-  const extraEl = $('qr-user-extra');
-  if (extraRow && extraEl) {
-    const extraParts = [major, grade].filter(Boolean);
-    if (isAuthenticated && extraParts.length) {
-      extraEl.textContent = extraParts.join(' · ');
-      extraRow.hidden = false;
-    } else {
-      extraEl.textContent = '-';
-      extraRow.hidden = true;
-    }
+  if (extraRow) {
+    extraRow.hidden = false;
   }
 }
 

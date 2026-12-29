@@ -46,6 +46,8 @@ class WorkbenchUiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn('<span id="qr-user-id" class="qr-user-val is-empty">-</span>', html)
                 self.assertIn('<span id="qr-user-college" class="qr-user-val is-empty">-</span>', html)
                 self.assertIn('<span id="qr-user-class" class="qr-user-val is-empty">-</span>', html)
+                self.assertIn('<div id="qr-user-extra-row" class="qr-user-field">', html)
+                self.assertIn('<span id="qr-user-extra" class="qr-user-val is-empty">-</span>', html)
                 self.assertIn('id="refresh-profile-btn"', html)
                 self.assertIn("no-store", page.headers.get("Cache-Control", ""))
 
@@ -64,6 +66,7 @@ class WorkbenchUiTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("renderUserProfile", js_text)
                 self.assertIn("setField('qr-user-name', name, '未获取到', '-')", js_text)
                 self.assertIn("setField('qr-user-college', college, '未获取到', '-')", js_text)
+                self.assertIn("setField('qr-user-extra', extra, '未获取到', '-')", js_text)
                 self.assertIn("AbortController", js_text)
                 self.assertIn("已登录 · 待选课地址", js_text)
                 self.assertIn("canSyncSession", js_text)
