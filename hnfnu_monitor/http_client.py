@@ -25,7 +25,11 @@ import httpx
 from bs4 import BeautifulSoup, Tag
 
 from .config import (
+    EAMS_HOME_EXT_URL,
     EAMS_HOME_URL,
+    EAMS_SECURITY_MY_URL,
+    EAMS_STD_DETAIL_INNER_URL,
+    EAMS_STD_DETAIL_URL,
     ELECT_COURSE_PATH,
     MonitorConfig,
     SCHOOL_HOST,
@@ -437,11 +441,340 @@ def parse_lyuap_scan_response(text: str) -> tuple[str, dict[str, str]]:
         password = str(data.get("passWord") or data.get("password") or "").strip()
         service = str(data.get("service") or "").strip()
         if username:
-            return "confirmed", {"userName": username, "passWord": password, "service": service}
+            result = {"userName": username, "passWord": password, "service": service}
+            for extra_key in ("realName", "trueName", "name", "xm", "className", "adminClass", "bj", "deptName", "college", "major", "grade"):
+                extra_val = data.get(extra_key)
+                if isinstance(extra_val, str) and extra_val.strip():
+                    result[extra_key] = extra_val.strip()
+            return "confirmed", result
     msg = str(meta.get("message") or parsed.get("message") or "").strip().lower()
     if any(k in msg for k in ("过期", "失效", "超时", "expired", "timeout")):
         return "expired", {}
     return "waiting", {}
+
+
+_PROFILE_FIELDS = ("name", "student_id", "class_name", "college", "major", "grade")
+_PROFILE_PLACEHOLDERS = frozenset({"", "-", "--", "—", "无", "暂无", "未知", "null", "none", "undefined", "n/a"})
+_PROFILE_PRIMARY_LABELS: dict[str, tuple[str, ...]] = {
+    "student_id": ("学号", "学生学号", "学工号"),
+    "name": ("姓名", "学生姓名", "真实姓名", "中文姓名", "用户姓名"),
+    "class_name": ("所属班级", "行政班级", "行政班", "班级", "所在班级", "班级名称", "自然班"),
+    "college": ("院系", "所属院系", "学院", "所属学院", "所在学院", "所在院系", "所属部门", "部门"),
+    "major": ("专业", "所属专业", "主修专业", "所在专业", "专业名称"),
+    "grade": ("年级", "所在年级", "当前年级", "入学年级"),
+}
+_PROFILE_SECONDARY_LABELS: dict[str, tuple[str, ...]] = {
+    "student_id": ("账号", "用户名", "登录名", "帐号"),
+}
+_ALL_PROFILE_LABELS = frozenset(
+    label
+    for group in (*_PROFILE_PRIMARY_LABELS.values(), *_PROFILE_SECONDARY_LABELS.values())
+    for label in group
+)
+_LABEL_TO_PRIMARY_FIELD = {
+    label: field
+    for field, labels in _PROFILE_PRIMARY_LABELS.items()
+    for label in labels
+}
+_LABEL_TO_SECONDARY_FIELD = {
+    label: field
+    for field, labels in _PROFILE_SECONDARY_LABELS.items()
+    for label in labels
+}
+_MULTI_KV_LABEL_RE = re.compile(
+    r"(?<![\u4e00-\u9fffA-Za-z0-9])("
+    + "|".join(re.escape(lbl) for lbl in sorted(_ALL_PROFILE_LABELS, key=len, reverse=True))
+    + r")\s*[:：]\s*"
+)
+
+
+def _normalize_profile_label(raw: str) -> str:
+    return re.sub(r"[\s\u00a0\u3000]+", "", raw).strip(":：")
+
+
+def _clean_profile_value(field: str, value: object) -> str:
+    if value is None or isinstance(value, bool):
+        return ""
+    text = re.sub(r"[\s\u00a0\u3000]+", " ", str(value)).strip()
+    if not text or text.lower() in _PROFILE_PLACEHOLDERS:
+        return ""
+    if len(text) > 64 or any(ch in text for ch in "<>{};"):
+        return ""
+    lowered = text.lower()
+    if lowered.startswith(("http://", "https://", "javascript:")):
+        return ""
+    normalized = _normalize_profile_label(text)
+    if normalized in _ALL_PROFILE_LABELS:
+        return ""
+    if field == "student_id":
+        compact = text.replace(" ", "")
+        if not re.fullmatch(r"[A-Za-z0-9_-]{4,32}", compact):
+            return ""
+        return compact
+    if field == "name":
+        if len(text) > 30 or text.isdigit():
+            return ""
+        if any(bad in text for bad in ("退出", "登录", "密码", "修改", "首页", "教务", "系统", "菜单")):
+            return ""
+        return text
+    if field == "grade":
+        if len(text) > 20:
+            return ""
+        return text
+    return text
+
+
+def _profile_from_payload(payload: object) -> dict[str, str]:
+    """Extract clean student profile fields from a JSON dict (CAS/EAMS API payload)."""
+    if not isinstance(payload, dict):
+        return {}
+    mapping: dict[str, tuple[str, ...]] = {
+        "student_id": ("student_id", "studentId", "stdCode", "xh", "userName", "username", "userId", "code", "account"),
+        "name": ("name", "realName", "trueName", "studentName", "stdName", "xm", "fullName", "nickName"),
+        "class_name": ("class_name", "className", "adminClassName", "adminClass", "bjmc", "bj", "clazzName", "clazz"),
+        "college": ("college", "collegeName", "department", "deptName", "yxmc", "academy"),
+        "major": ("major", "majorName", "zymc", "specialty"),
+        "grade": ("grade", "gradeName", "nj"),
+    }
+    extracted: dict[str, str] = {}
+    for field, keys in mapping.items():
+        for key in keys:
+            val = _clean_profile_value(field, payload.get(key))
+            if val:
+                extracted[field] = val
+                break
+    if extracted.get("name") and extracted.get("name") == extracted.get("student_id"):
+        extracted.pop("name", None)
+    return extracted
+
+
+def _merge_student_profile(
+    base: dict[str, str],
+    incoming: dict[str, str],
+    *,
+    prefer_incoming: bool = False,
+) -> dict[str, str]:
+    merged = {field: base.get(field, "") for field in _PROFILE_FIELDS if base.get(field)}
+    for field in _PROFILE_FIELDS:
+        val = _clean_profile_value(field, incoming.get(field, ""))
+        if not val:
+            continue
+        if prefer_incoming or not merged.get(field):
+            merged[field] = val
+    return merged
+
+
+def _format_student_profile(profile: dict[str, str], fetched_at: str = "") -> dict[str, str] | None:
+    cleaned = {field: _clean_profile_value(field, profile.get(field, "")) for field in _PROFILE_FIELDS}
+    if not any(cleaned.values()):
+        return None
+    if fetched_at:
+        cleaned["fetched_at"] = fetched_at
+    elif profile.get("fetched_at"):
+        cleaned["fetched_at"] = str(profile["fetched_at"])
+    return cleaned
+
+
+def _extract_name_id_pair(text: str) -> tuple[str, str]:
+    compact = re.sub(r"[\s\u00a0\u3000]+", " ", text).strip()
+    compact = re.sub(r"^(?:欢迎您?|您好|你好|当前用户|登录用户|学生)\s*[,，:：]?\s*", "", compact)
+    if not compact or len(compact) > 64:
+        return "", ""
+    # Common EAMS header formats: "张三(2023010101)", "张三（2023010101）", "欢迎您，张三(2023010101)"
+    m1 = re.search(r"([\u4e00-\u9fff·•]{2,20}|[A-Za-z][A-Za-z\s·]{1,24})\s*[（(]\s*([A-Za-z0-9_-]{5,24})\s*[）)]", compact)
+    if m1:
+        name = _clean_profile_value("name", m1.group(1))
+        sid = _clean_profile_value("student_id", m1.group(2))
+        if name and sid:
+            return name, sid
+    m2 = re.search(r"([A-Za-z0-9_-]{5,24})\s*[（(]\s*([\u4e00-\u9fff·•]{2,20})\s*[）)]", compact)
+    if m2:
+        sid = _clean_profile_value("student_id", m2.group(1))
+        name = _clean_profile_value("name", m2.group(2))
+        if name and sid:
+            return name, sid
+    return "", ""
+
+
+def _is_label_cell(cell: Tag) -> bool:
+    classes = {c.lower() for c in (cell.get("class") or [])}
+    if "title" in classes or "label" in classes:
+        return True
+    raw = _text(cell)
+    if raw.endswith((":", "：")):
+        return True
+    return _normalize_profile_label(raw) in _ALL_PROFILE_LABELS
+
+
+def parse_student_profile(content: bytes | str, page_url: str = "") -> dict[str, str]:
+    """Extract student personal info (name, student_id, class_name, college, major, grade) from EAMS HTML/JSON."""
+    text = content.decode("utf-8", errors="replace") if isinstance(content, bytes) else str(content or "")
+    stripped = text.strip()
+    if not stripped:
+        return {}
+    if stripped.startswith("{") and stripped.endswith("}"):
+        try:
+            parsed = json.loads(stripped)
+        except ValueError:
+            parsed = None
+        if isinstance(parsed, dict):
+            nested = parsed.get("data") if isinstance(parsed.get("data"), dict) else None
+            merged = _profile_from_payload(parsed)
+            if nested:
+                merged = _merge_student_profile(merged, _profile_from_payload(nested), prefer_incoming=True)
+            return merged
+
+    soup = BeautifulSoup(text, "html.parser")
+    if soup.find("input", attrs={"type": re.compile(r"^password$", re.IGNORECASE)}):
+        return {}
+    plain = " ".join(soup.get_text(" ", strip=True).split())
+    if not plain or (page_url and _looks_like_login(page_url, plain)):
+        return {}
+
+    primary: dict[str, str] = {}
+    secondary: dict[str, str] = {}
+
+    def record_pair(raw_label: str, raw_value: str) -> None:
+        norm_label = _normalize_profile_label(raw_label)
+        if norm_label in _LABEL_TO_PRIMARY_FIELD:
+            field = _LABEL_TO_PRIMARY_FIELD[norm_label]
+            val = _clean_profile_value(field, raw_value)
+            if val and not primary.get(field):
+                primary[field] = val
+        elif norm_label in _LABEL_TO_SECONDARY_FIELD:
+            field = _LABEL_TO_SECONDARY_FIELD[norm_label]
+            val = _clean_profile_value(field, raw_value)
+            if val and not secondary.get(field):
+                secondary[field] = val
+
+    def try_inline_kv(cell_text: str) -> bool:
+        multi = list(_MULTI_KV_LABEL_RE.finditer(cell_text))
+        if len(multi) >= 2:
+            matched_any = False
+            for idx_m, m in enumerate(multi):
+                end_pos = multi[idx_m + 1].start() if idx_m + 1 < len(multi) else len(cell_text)
+                val_slice = cell_text[m.end() : end_pos].strip(" \t\r\n,，;；|/")
+                if val_slice:
+                    record_pair(m.group(1), val_slice)
+                    matched_any = True
+            return matched_any
+        match = re.match(r"^\s*([^\s:：]{1,12}(?:[\s\u00a0\u3000]+[^\s:：]{1,6})?)\s*[:：]\s*(.+?)\s*$", cell_text)
+        if not match:
+            return False
+        norm = _normalize_profile_label(match.group(1))
+        if norm in _ALL_PROFILE_LABELS:
+            record_pair(match.group(1), match.group(2))
+            return True
+        return False
+
+    # 1. HTML tables (e.g. Supwisdom EAMS stdDetail.action <table id="studentInfoTb" class="infoTable">)
+    for row in soup.find_all("tr"):
+        cells = row.find_all(["th", "td"], recursive=False)
+        if not cells:
+            continue
+        idx = 0
+        while idx < len(cells):
+            cell_text = _text(cells[idx])
+            if try_inline_kv(cell_text):
+                idx += 1
+                continue
+            norm = _normalize_profile_label(cell_text)
+            if norm in _ALL_PROFILE_LABELS and idx + 1 < len(cells):
+                next_cell = cells[idx + 1]
+                if not _is_label_cell(next_cell):
+                    record_pair(cell_text, _text(next_cell))
+                    idx += 2
+                    continue
+            idx += 1
+
+    # 2. Definition lists (<dl><dt>...</dt><dd>...</dd></dl>)
+    for dt in soup.find_all("dt"):
+        dd = dt.find_next_sibling("dd")
+        if dd is not None:
+            record_pair(_text(dt), _text(dd))
+
+    # 3. Short leaf elements with "Label：Value" (e.g. homeExt info cards)
+    for tag in soup.find_all(["li", "p", "span", "div"]):
+        if tag.find(["table", "ul", "ol", "dl", "form"]):
+            continue
+        tag_text = _text(tag)
+        if not tag_text or len(tag_text) > 90:
+            continue
+        if ":" in tag_text or "：" in tag_text:
+            try_inline_kv(tag_text)
+
+    # 4. EAMS header personal-name / security/my.action / welcome elements: "张三(2023010101)"
+    for tag in soup.find_all(["a", "span", "div", "strong", "em", "p", "li"]):
+        if tag.find(["table", "form"]):
+            continue
+        href = str(tag.get("href", "")).lower()
+        marker = " ".join(
+            [str(tag.get("id", "")), " ".join(tag.get("class") or []), str(tag.get("title", "")), href]
+        ).lower()
+        if not any(
+            k in marker
+            for k in (
+                "personal-name",
+                "person_title",
+                "user-name",
+                "user_name",
+                "username",
+                "student-name",
+                "std-info",
+                "user-info",
+                "user_info",
+                "person_info",
+                "welcome",
+                "security/my.action",
+                "stddetail.action",
+            )
+        ):
+            continue
+        tag_text = _text(tag)
+        name_val, sid_val = _extract_name_id_pair(tag_text)
+        if name_val and not primary.get("name"):
+            primary["name"] = name_val
+        if sid_val and not primary.get("student_id"):
+            primary["student_id"] = sid_val
+        elif "person_title_1" in marker and not primary.get("name"):
+            cleaned_name = _clean_profile_value("name", tag_text)
+            if cleaned_name:
+                primary["name"] = cleaned_name
+        elif "person_title_2" in marker and not primary.get("student_id"):
+            cleaned_sid = _clean_profile_value("student_id", tag_text)
+            if cleaned_sid:
+                primary["student_id"] = cleaned_sid
+
+    # 5. Conservative plain-text fallback for inline header strings like "欢迎您，张三(2023010101)"
+    if not primary.get("name") or not primary.get("student_id"):
+        for match in re.finditer(r"(?:欢迎您?|当前用户|登录用户|学生)\s*[,，:：]?\s*([^\s,，。;；]{2,40})", plain):
+            name_val, sid_val = _extract_name_id_pair(match.group(1))
+            if name_val and not primary.get("name"):
+                primary["name"] = name_val
+            if sid_val and not primary.get("student_id"):
+                primary["student_id"] = sid_val
+
+    return _merge_student_profile(secondary, primary, prefer_incoming=True)
+
+
+def _extract_std_detail_suburls(content: bytes | str, page_url: str) -> list[str]:
+    """Find EAMS stdDetail sub-action URLs (e.g. stdDetail!innerIndex.action) referenced in HTML/JS."""
+    text = content.decode("utf-8", errors="replace") if isinstance(content, bytes) else str(content or "")
+    candidates: list[str] = []
+    seen: set[str] = set()
+    skip_words = ("picture", "photo", "image", "export", "print", "download", "alter", "punish", "reward", "contact", "family")
+    for match in re.finditer(r"['\"]([^'\"\s<>]*stdDetail![A-Za-z0-9_]+\.action(?:\?[^'\"\s<>]*)?)['\"]", text, re.IGNORECASE):
+        raw = match.group(1).replace("&amp;", "&")
+        lowered = raw.lower()
+        if any(word in lowered for word in skip_words):
+            continue
+        full = urljoin(page_url, raw)
+        if is_school_eams_url(full) and full not in seen:
+            seen.add(full)
+            candidates.append(full)
+    # Prioritize innerIndex / info / baseInfo sub-pages.
+    candidates.sort(key=lambda u: 0 if any(k in u.lower() for k in ("innerindex", "baseinfo", "!info", "stdinfo")) else 1)
+    return candidates[:3]
 
 
 def _extract_lyuap_ticket(payload: object) -> tuple[str, str, str, str]:
@@ -1651,10 +1984,18 @@ class EamsHttpSession:
         self._login_challenge: LoginChallenge | None = None
         self._login_captcha_data_url: str = ""
         self._qr_session: QrLoginSession | None = None
+        self._user_profile: dict[str, str] = {}
+        self._profile_attempted: bool = False
 
     @property
     def authenticated(self) -> bool:
         return self._client is not None and self._cookies_loaded
+
+    @property
+    def user_profile(self) -> dict[str, str] | None:
+        if not self.authenticated:
+            return None
+        return _format_student_profile(self._user_profile)
 
     @property
     def ready(self) -> bool:
@@ -1773,6 +2114,8 @@ class EamsHttpSession:
             raise ValueError("Cookie header did not contain any cookies.")
         client = self._require_client()
         self._reset_catalog()
+        self._user_profile = {}
+        self._profile_attempted = False
         client.cookies.clear()
         for name, cookie_val in pairs:
             client.cookies.set(name, cookie_val, domain=SCHOOL_HOST, path="/")
@@ -1796,6 +2139,8 @@ class EamsHttpSession:
             raise ValueError("Cookie list did not contain any valid cookies.")
         client = self._require_client()
         self._reset_catalog()
+        self._user_profile = {}
+        self._profile_attempted = False
         client.cookies.clear()
         for name, val, domain, cookie_path in cleaned:
             client.cookies.set(name, val, domain=domain, path=cookie_path)
@@ -1985,6 +2330,85 @@ class EamsHttpSession:
     def cancel_qr_login(self) -> None:
         self._qr_session = None
 
+    async def fetch_user_profile(
+        self,
+        *,
+        seed: dict[str, str] | None = None,
+        initial_html: bytes | str = "",
+        initial_url: str = "",
+        force: bool = False,
+    ) -> dict[str, str] | None:
+        """Best-effort fetch of logged-in student's name, student_id, class_name, college, major, and grade."""
+        if not self.authenticated:
+            return None
+        profile: dict[str, str] = {} if force else dict(self._user_profile)
+        if seed:
+            profile = _merge_student_profile(profile, seed, prefer_incoming=False)
+        if initial_html:
+            profile = _merge_student_profile(
+                profile,
+                parse_student_profile(initial_html, initial_url or EAMS_HOME_URL),
+                prefer_incoming=True,
+            )
+
+        def _core_complete(data: dict[str, str]) -> bool:
+            return bool(data.get("name") and data.get("student_id") and data.get("college") and data.get("class_name"))
+
+        visited: set[str] = set()
+        if initial_url:
+            visited.add(initial_url)
+
+        async def _probe_page(url: str, *, prefer: bool = True) -> tuple[int, bytes, str]:
+            if not is_school_eams_url(url) or url in visited:
+                return 0, b"", ""
+            visited.add(url)
+            try:
+                resp = await self._auth_request(
+                    "GET",
+                    url,
+                    headers={"Referer": EAMS_HOME_URL},
+                    timeout_seconds=4.5,
+                )
+            except Exception:
+                return 0, b"", ""
+            final_url = str(resp.url)
+            visited.add(final_url)
+            if resp.status_code != 200 or not is_school_eams_url(final_url):
+                return resp.status_code, b"", final_url
+            parsed = parse_student_profile(resp.content, final_url)
+            nonlocal profile
+            if parsed:
+                profile = _merge_student_profile(profile, parsed, prefer_incoming=prefer)
+            return resp.status_code, resp.content, final_url
+
+        if not _core_complete(profile):
+            status_code, detail_html, detail_url = await _probe_page(EAMS_STD_DETAIL_URL, prefer=True)
+            if status_code == 200 and not _core_complete(profile):
+                sub_urls = _extract_std_detail_suburls(detail_html, detail_url or EAMS_STD_DETAIL_URL)
+                if EAMS_STD_DETAIL_INNER_URL not in sub_urls and EAMS_STD_DETAIL_INNER_URL not in visited:
+                    sub_urls.append(EAMS_STD_DETAIL_INNER_URL)
+                for sub_url in sub_urls:
+                    await _probe_page(sub_url, prefer=True)
+                    if _core_complete(profile):
+                        break
+
+        if not _core_complete(profile):
+            await _probe_page(EAMS_HOME_EXT_URL, prefer=False)
+
+        if not (profile.get("name") and profile.get("student_id")):
+            await _probe_page(EAMS_HOME_URL, prefer=False)
+
+        if not (profile.get("name") and profile.get("student_id")):
+            await _probe_page(EAMS_SECURITY_MY_URL, prefer=False)
+
+        formatted = _format_student_profile(profile, fetched_at=datetime.now(timezone.utc).isoformat())
+        self._profile_attempted = True
+        if formatted is not None:
+            self._user_profile = formatted
+        elif force:
+            self._user_profile = {}
+        return self.user_profile
+
     async def start_qr_login(self, provider: str = "wechat", login_url: str = "") -> dict[str, object]:
         """Start a WeChat or HNFNU App QR login session and return a base64 QR image for the Web UI."""
         normalized = provider.strip().lower()
@@ -2002,6 +2426,7 @@ class EamsHttpSession:
         if challenge.authenticated:
             self._cookies_loaded = True
             self._cookie_source = self._cookie_source or f"qr_{normalized}"
+            profile = await self.fetch_user_profile(initial_html=response.content, initial_url=page_url)
             return {
                 "provider": normalized,
                 "protocol": "already_authenticated",
@@ -2010,6 +2435,7 @@ class EamsHttpSession:
                 "message": "当前会话已处于 EAMS 登录状态。",
                 "qr_data_url": "",
                 "login_url": page_url,
+                "user_profile": profile,
             }
 
         entry = parse_qr_entry(response.content, page_url, normalized)
@@ -2314,6 +2740,7 @@ class EamsHttpSession:
         login_type: str,
         *,
         _retried_multi: bool = False,
+        profile_seed: dict[str, str] | None = None,
     ) -> dict[str, object]:
         """Exchange lyuapServer QR scan credentials for a CAS ticket and establish EAMS session."""
         target_service = (service_url or qr.service_url or EAMS_HOME_URL).strip() or EAMS_HOME_URL
@@ -2352,6 +2779,7 @@ class EamsHttpSession:
                     uid = str(users[0].get("userId") or "").strip()
                     pwd = str(users[0].get("passWord") or "").strip()
                     if uid:
+                        merged_seed = _merge_student_profile(profile_seed or {}, _profile_from_payload(users[0]), prefer_incoming=True)
                         return await self._complete_lyuap_ticket_login(
                             qr,
                             uid,
@@ -2359,6 +2787,7 @@ class EamsHttpSession:
                             target_service,
                             "15",
                             _retried_multi=True,
+                            profile_seed=merged_seed,
                         )
             self._qr_session = None
             return qr.public_dict("failed", _describe_lyuap_ticket_error(err_code, err_detail))
@@ -2381,6 +2810,7 @@ class EamsHttpSession:
             headers={"Referer": qr.login_url},
             allow_qr_hosts=True,
         )
+        home_resp = ticket_resp
         home_check = parse_login_page(
             ticket_resp.content,
             str(ticket_resp.url),
@@ -2395,9 +2825,19 @@ class EamsHttpSession:
 
         self._qr_session = None
         self._reset_catalog()
+        self._user_profile = {}
         self._cookies_loaded = True
         self._cookie_source = f"qr_{qr.provider}"
-        return qr.public_dict("confirmed", "扫码登录成功！正在自动识别选课轮次并加载课程表。")
+        seed = _merge_student_profile({"student_id": username.strip()}, profile_seed or {}, prefer_incoming=False)
+        profile = await self.fetch_user_profile(
+            seed=seed,
+            initial_html=home_resp.content,
+            initial_url=str(home_resp.url),
+            force=True,
+        )
+        result = qr.public_dict("confirmed", "扫码登录成功！正在自动识别选课轮次并加载课程表。")
+        result["user_profile"] = profile
+        return result
 
     async def poll_qr_login(self) -> dict[str, object]:
         """Poll active QR login session and finalize EAMS cookies once confirmed."""
@@ -2443,6 +2883,7 @@ class EamsHttpSession:
                 scan_data.get("passWord", ""),
                 qr.service_url or scan_data.get("service", "") or EAMS_HOME_URL,
                 qr.login_type or ("4" if qr.protocol == "lyuap_app_qr" else "3"),
+                profile_seed=_profile_from_payload(scan_data),
             )
 
         status = "waiting"
@@ -2527,6 +2968,7 @@ class EamsHttpSession:
                 pass_word,
                 svc,
                 qr.login_type or "13",
+                profile_seed=_profile_from_payload(open_data),
             )
 
         if qr.protocol in {"wechat_open", "wecom"} and qr.callback_url and code_or_url:
@@ -2563,9 +3005,17 @@ class EamsHttpSession:
 
         self._qr_session = None
         self._reset_catalog()
+        self._user_profile = {}
         self._cookies_loaded = True
         self._cookie_source = f"qr_{qr.provider}"
-        return qr.public_dict("confirmed", "扫码登录成功！正在自动识别选课轮次并加载课程表。")
+        profile = await self.fetch_user_profile(
+            initial_html=home_resp.content,
+            initial_url=str(home_resp.url),
+            force=True,
+        )
+        result = qr.public_dict("confirmed", "扫码登录成功！正在自动识别选课轮次并加载课程表。")
+        result["user_profile"] = profile
+        return result
 
     async def init_direct_login(self, login_url: str = "") -> dict[str, object]:
         """Fetch the EAMS/CAS login page and optional CAPTCHA image for in-Web-UI authentication."""
@@ -2584,6 +3034,7 @@ class EamsHttpSession:
             self._cookies_loaded = True
             if not self._cookie_source:
                 self._cookie_source = "direct_login"
+            await self.fetch_user_profile(initial_html=response.content, initial_url=str(response.url))
         return challenge.public_dict(captcha_data_url)
 
     async def refresh_login_captcha(self) -> dict[str, object]:
@@ -2637,12 +3088,14 @@ class EamsHttpSession:
             data=form_data,
             headers={"Referer": challenge.login_url},
         )
+        profile_resp = response
         next_challenge = parse_login_page(response.content, str(response.url), status_code=response.status_code)
         if not next_challenge.authenticated:
             # Double check EAMS home in case login returned an intermediate redirect/script page.
             check_resp = await self._auth_request("GET", EAMS_HOME_URL)
             check_check = parse_login_page(check_resp.content, str(check_resp.url), status_code=check_resp.status_code)
             if check_check.authenticated:
+                profile_resp = check_resp
                 next_challenge = LoginChallenge(
                     authenticated=True,
                     login_url=str(check_resp.url),
@@ -2667,8 +3120,15 @@ class EamsHttpSession:
         self._login_challenge = None
         self._login_captcha_data_url = ""
         self._reset_catalog()
+        self._user_profile = {}
         self._cookies_loaded = True
         self._cookie_source = "direct_login"
+        await self.fetch_user_profile(
+            seed={"student_id": user},
+            initial_html=profile_resp.content,
+            initial_url=str(profile_resp.url),
+            force=True,
+        )
         return next_challenge.public_dict("")
 
     async def sync_edge_cookies(self) -> int:
@@ -2682,6 +3142,8 @@ class EamsHttpSession:
         if not cookies:
             raise LoginRequiredError("No HNFNU EAMS cookies were found. Log in in the dedicated Edge window first.")
         self._reset_catalog()
+        self._user_profile = {}
+        self._profile_attempted = False
         client.cookies.clear()
         for cookie in cookies:
             client.cookies.set(cookie["name"], cookie["value"], domain=cookie["domain"], path=cookie.get("path") or "/")
@@ -2858,6 +3320,8 @@ class EamsHttpSession:
             text = _response_text(response)
             if _looks_like_login(str(response.url), text):
                 self._cookies_loaded = False
+                self._user_profile = {}
+                self._profile_attempted = False
                 raise LoginRequiredError("EAMS 登录状态已失效，请重新登录后再自动识别。")
             profiles = parse_election_profiles(response.content, str(response.url))
             if not profiles:
@@ -2865,6 +3329,8 @@ class EamsHttpSession:
                 alt_resp = await self._request("GET", index_alt, priority=1, timeout=poll_timeout)
                 if _looks_like_login(str(alt_resp.url), _response_text(alt_resp)):
                     self._cookies_loaded = False
+                    self._user_profile = {}
+                    self._profile_attempted = False
                     raise LoginRequiredError("EAMS 登录状态已失效，请重新登录后再自动识别。")
                 profiles = parse_election_profiles(alt_resp.content, str(alt_resp.url))
             if not profiles:
@@ -2875,6 +3341,8 @@ class EamsHttpSession:
         page_resp = await self._request("GET", default_page_url, priority=1, timeout=poll_timeout)
         if _looks_like_login(str(page_resp.url), _response_text(page_resp)):
             self._cookies_loaded = False
+            self._user_profile = {}
+            self._profile_attempted = False
             raise LoginRequiredError("EAMS 登录状态已失效，请重新登录后再试。")
         endpoints = parse_election_endpoints(page_resp.content, str(page_resp.url))
         selected_serials, definitive = parse_selected_course_serials(page_resp.content)

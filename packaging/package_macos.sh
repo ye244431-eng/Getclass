@@ -5,7 +5,7 @@ set -euo pipefail
 # Usage: bash packaging/package_macos.sh <arch_label> <version> <core_dist_dir> <electron_out_dir> <release_dir>
 
 ARCH_LABEL="${1:?arch_label required (amd64|arm64)}"
-APP_VERSION="${2:?version required (e.g. 0.1.4)}"
+APP_VERSION="${2:?version required (e.g. 0.1.5)}"
 CORE_DIST="${3:?core dist dir required}"
 ELECTRON_OUT="${4:?electron out dir required}"
 RELEASE_DIR="${5:?release output dir required}"

@@ -553,7 +553,7 @@ function renderTrendCharts(series) {
 function saveSnapshot() {
   if (!state) return;
   try {
-    const { performance, waiting, scheduled_preflight, catalog, history, ...snapshot } = state;
+    const { user_profile, performance, waiting, scheduled_preflight, catalog, history, ...snapshot } = state;
     localStorage.setItem(SNAP_KEY, JSON.stringify(snapshot));
   } catch (_) {}
 }
@@ -752,6 +752,82 @@ function cookieSourceLabel(source) {
   return 'EAMS 会话';
 }
 
+const DEFAULT_USER_AVATAR_SVG = '<svg class="nav-icon" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 20a8 8 0 0 1 16 0"/></svg>';
+
+function renderUserProfile(s) {
+  const card = $('qr-user-card');
+  if (!card) return;
+  const isAuthenticated = Boolean(s.authenticated || s.session_ready);
+  const profile = isAuthenticated && s.user_profile && typeof s.user_profile === 'object' ? s.user_profile : null;
+  const name = String(profile?.name || '').trim();
+  const studentId = String(profile?.student_id || '').trim();
+  const className = String(profile?.class_name || '').trim();
+  const college = String(profile?.college || '').trim();
+  const major = String(profile?.major || '').trim();
+  const gradeRaw = String(profile?.grade || '').trim();
+  const grade = gradeRaw ? (gradeRaw.endsWith('级') ? gradeRaw : `${gradeRaw}级`) : '';
+
+  card.classList.toggle('authenticated', isAuthenticated);
+  const refreshBtn = $('refresh-profile-btn');
+  if (refreshBtn) refreshBtn.hidden = !isAuthenticated;
+
+  const avatar = $('qr-user-avatar');
+  if (avatar) {
+    if (isAuthenticated && name) {
+      avatar.textContent = name.slice(0, 1);
+    } else if (avatar.dataset.icon !== 'default' || avatar.childElementCount === 0) {
+      avatar.innerHTML = DEFAULT_USER_AVATAR_SVG;
+    }
+    avatar.dataset.icon = isAuthenticated && name ? 'char' : 'default';
+  }
+
+  const heading = $('qr-user-heading');
+  const sub = $('qr-user-sub');
+  if (heading) {
+    heading.textContent = name || (isAuthenticated ? '已登录 EAMS' : '个人信息');
+  }
+  if (sub) {
+    if (!isAuthenticated) {
+      sub.textContent = '扫码登录后自动读取姓名、学号、学院与班级';
+    } else if (name && studentId && college && className) {
+      sub.textContent = `${cookieSourceLabel(s.cookie_source)} · 已同步学籍信息`;
+    } else if (name || studentId || college || className) {
+      sub.textContent = `${cookieSourceLabel(s.cookie_source)} · 可点击右侧按钮刷新完整信息`;
+    } else {
+      sub.textContent = `${cookieSourceLabel(s.cookie_source)} · 暂未获取到学籍信息，可点击刷新`;
+    }
+  }
+
+  const setField = (id, value, fallbackAuthed, fallbackUnauthed) => {
+    const el = $(id);
+    if (!el) return;
+    if (value) {
+      el.textContent = value;
+      el.classList.remove('is-empty');
+    } else {
+      el.textContent = isAuthenticated ? fallbackAuthed : fallbackUnauthed;
+      el.classList.add('is-empty');
+    }
+  };
+  setField('qr-user-name', name, '未获取到', '-');
+  setField('qr-user-id', studentId, '未获取到', '-');
+  setField('qr-user-college', college, '未获取到', '-');
+  setField('qr-user-class', className, '未获取到', '-');
+
+  const extraRow = $('qr-user-extra-row');
+  const extraEl = $('qr-user-extra');
+  if (extraRow && extraEl) {
+    const extraParts = [major, grade].filter(Boolean);
+    if (isAuthenticated && extraParts.length) {
+      extraEl.textContent = extraParts.join(' · ');
+      extraRow.hidden = false;
+    } else {
+      extraEl.textContent = '-';
+      extraRow.hidden = true;
+    }
+  }
+}
+
 function renderState(s, isLive = true) {
   renderDiagnostics(s);
   state = s;
@@ -863,6 +939,7 @@ function renderState(s, isLive = true) {
   $('kpi-req-foot').textContent = `最近 1 分钟 ${reqMetrics.requests_last_minute || 0} 次 · 限流 ${reqMetrics['429_count'] || 0} 次`;
 
   // Session page status card
+  renderUserProfile(s);
   if ($('direct-login-badge')) {
     $('direct-login-badge').textContent = isAuthenticated ? '已登录' : '未登录';
     $('direct-login-badge').className = `pill ${isAuthenticated ? 'OPEN' : 'UNKNOWN'}`;
@@ -1509,6 +1586,9 @@ if ($('qr-cancel-btn')) {
 }
 if ($('qr-embedded-btn')) {
   $('qr-embedded-btn').addEventListener('click', () => openEmbeddedEamsView());
+}
+if ($('refresh-profile-btn')) {
+  $('refresh-profile-btn').addEventListener('click', (e) => runRequest('/api/auth/profile/refresh', 'POST', null, e.currentTarget));
 }
 switchLoginTab('wechat');
 

@@ -1,7 +1,7 @@
 {
   "name": "hnfnu-monitor-electron",
   "productName": "HNFNU Monitor",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "HNFNU EAMS Course Monitor Desktop Workbench (Electron)",
   "main": "main.js",
   "private": true,

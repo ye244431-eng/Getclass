@@ -18,6 +18,7 @@ from hnfnu_monitor.http_client import (
     parse_login_page,
     parse_lyuap_scan_response,
     parse_qr_entry,
+    parse_student_profile,
     parse_wechat_poll_response,
     parse_wecom_poll_response,
 )
@@ -809,6 +810,156 @@ class InAppLoginAndEmbeddedModeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("微信扫码会话", conn_data["message"])
                 self.assertTrue(conn_data["state"]["session_ready"])
                 self.assertEqual(edge_sync_calls, 0)
+            finally:
+                await client.close()
+
+    def test_parse_student_profile_handles_stddetail_home_inline_and_rejects_login(self) -> None:
+        std_detail_html = """
+        <html><body>
+          <table id="studentInfoTb" class="infoTable">
+            <tr><td class="title" colspan="5">学籍信息</td></tr>
+            <tr>
+              <td class="title">学　号：</td><td>2023010203</td>
+              <td class="title">姓 名：</td><td>李明</td>
+              <td rowspan="5"><img src="/eams/showPicture.action?id=1" /></td>
+            </tr>
+            <tr><td class="title">英文名：</td><td>Li Ming</td><td class="title">年级：</td><td>2023</td></tr>
+            <tr><td class="title">院系：</td><td>计算机学院</td><td class="title">专业：</td><td>计算机科学与技术</td></tr>
+            <tr><td class="title">所属班级：</td><td>2023级计科1班</td><td class="title">教学班：</td><td>不应该匹配</td></tr>
+          </table>
+        </body></html>
+        """
+        parsed = parse_student_profile(std_detail_html, "https://jwgl.hnfnu.edu.cn:9080/eams/stdDetail.action")
+        self.assertEqual(parsed["name"], "李明")
+        self.assertEqual(parsed["student_id"], "2023010203")
+        self.assertEqual(parsed["class_name"], "2023级计科1班")
+        self.assertEqual(parsed["college"], "计算机学院")
+        self.assertEqual(parsed["major"], "计算机科学与技术")
+        self.assertEqual(parsed["grade"], "2023")
+
+        home_html = """
+        <html><body>
+          <div class="header">
+            <a href="/eams/security/my.action" class="personal-name">王芳(2024050607)</a>
+          </div>
+          <div class="bar">学号：2024050607 姓名：王芳 所属班级：2024级软件工程2班</div>
+        </body></html>
+        """
+        home_parsed = parse_student_profile(home_html, EAMS_HOME_URL)
+        self.assertEqual(home_parsed["name"], "王芳")
+        self.assertEqual(home_parsed["student_id"], "2024050607")
+        self.assertEqual(home_parsed["class_name"], "2024级软件工程2班")
+
+        login_html = '<form><input type="text" name="username"><input type="password" name="password"><td>姓名：</td><td>假数据</td></form>'
+        self.assertEqual(parse_student_profile(login_html, LOGIN_URL), {})
+
+    async def test_qr_login_populates_user_profile_via_stddetail_subpage_and_refresh_endpoint(self) -> None:
+        lyuap_login = (
+            "https://sfrz.hnfnu.edu.cn/lyuapServer/login"
+            "?service=https%3A%2F%2Fjwgl.hnfnu.edu.cn%3A9080%2Feams%2Fhome.action"
+        )
+        spa_html = '<!DOCTYPE html><html><head><script src=/assets/js/wxLogin.js></script></head><body><div id=root></div></body></html>'
+        qr_b64 = "data:image/png;base64," + base64.b64encode(TINY_PNG).decode("ascii")
+        box = {"authed": False, "class_name": "2023级小学教育1班"}
+
+        def handler(request: httpx.Request) -> httpx.Response:
+            url = str(request.url)
+            if url.startswith(EAMS_HOME_URL):
+                if "ticket=ST-PROFILE-1" in url:
+                    box["authed"] = True
+                    return httpx.Response(
+                        302,
+                        request=request,
+                        headers={"Location": EAMS_HOME_URL, "Set-Cookie": "JSESSIONID=prof_ok; Path=/"},
+                    )
+                if not box["authed"]:
+                    return httpx.Response(302, request=request, headers={"Location": lyuap_login})
+                return httpx.Response(
+                    200,
+                    request=request,
+                    text='<html><body><a class="personal-name" href="/eams/security/my.action">陈晓(2023080109)</a></body></html>',
+                )
+            if url == lyuap_login:
+                return httpx.Response(200, request=request, text=spa_html)
+            if url == "https://sfrz.hnfnu.edu.cn/lyuapServer/QrCode?cmd=getQr":
+                return httpx.Response(200, request=request, json={"uuid": "APP_PROF_1", "content": qr_b64})
+            if url == "https://sfrz.hnfnu.edu.cn/lyuapServer/CheckScan":
+                return httpx.Response(
+                    200,
+                    request=request,
+                    json={
+                        "meta": {"success": True, "statusCode": 200, "message": "ok"},
+                        "data": {"userName": "2023080109", "passWord": "TOK", "service": EAMS_HOME_URL},
+                    },
+                )
+            if url == "https://sfrz.hnfnu.edu.cn/lyuapServer/v1/tickets":
+                return httpx.Response(201, request=request, json={"tgt": "TGT-P1", "ticket": "ST-PROFILE-1"})
+            if url == "https://jwgl.hnfnu.edu.cn:9080/eams/stdDetail.action":
+                return httpx.Response(
+                    200,
+                    request=request,
+                    text='<html><body><script>bg.go("/eams/stdDetail!innerIndex.action", "main");</script></body></html>',
+                )
+            if url == "https://jwgl.hnfnu.edu.cn:9080/eams/stdDetail!innerIndex.action":
+                return httpx.Response(
+                    200,
+                    request=request,
+                    text=(
+                        '<table id="studentInfoTb" class="infoTable">'
+                        '<tr><td class="title">学号：</td><td>2023080109</td><td class="title">姓名：</td><td>陈晓</td></tr>'
+                        f'<tr><td class="title">院系：</td><td>教育学院</td><td class="title">所属班级：</td><td>{box["class_name"]}</td></tr>'
+                        '<tr><td class="title">专业：</td><td>小学教育</td><td class="title">年级：</td><td>2023</td></tr>'
+                        '</table>'
+                    ),
+                )
+            if "stdElectCourse.action" in url:
+                return httpx.Response(200, request=request, text="<html><body>暂无开放选课轮次</body></html>")
+            return httpx.Response(404, request=request)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            config_path = root / "courses.json"
+            config_path.write_text('{"notifications":{"desktop":false},"courses":[]}', encoding="utf-8")
+            app = create_app(config_path, root / "profile", root / "status.sqlite3")
+            controller: WebMonitorController = app[CONTROLLER_KEY]
+            session = await controller._ensure_session()
+            await session._client.aclose()  # type: ignore[union-attr]
+            session._client = httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=False)
+
+            client = TestClient(TestServer(app))
+            await client.start_server()
+            try:
+                # Before login, profile refresh is rejected and state.user_profile is None.
+                unauth_ref = await client.post("/api/auth/profile/refresh")
+                self.assertEqual(unauth_ref.status, 400)
+                st0 = await (await client.get("/api/state")).json()
+                self.assertIsNone(st0["user_profile"])
+
+                # Complete QR login -> user_profile populated via stdDetail -> innerIndex.
+                await client.post("/api/auth/qr/start", json={"provider": "app"})
+                done = await (await client.post("/api/auth/qr/status")).json()
+                self.assertEqual(done["qr"]["status"], "confirmed")
+                profile = done["state"]["user_profile"]
+                self.assertIsNotNone(profile)
+                self.assertEqual(profile["name"], "陈晓")
+                self.assertEqual(profile["student_id"], "2023080109")
+                self.assertEqual(profile["class_name"], "2023级小学教育1班")
+                self.assertEqual(profile["college"], "教育学院")
+                self.assertEqual(profile["major"], "小学教育")
+                self.assertEqual(profile["grade"], "2023")
+
+                # Lite state also includes user_profile.
+                cat_v = done["state"]["catalog_version"]
+                lite = await (await client.get(f"/api/state?lite=1&catalog_version={cat_v}")).json()
+                self.assertEqual(lite["user_profile"]["class_name"], "2023级小学教育1班")
+
+                # Manual refresh re-fetches updated profile from EAMS.
+                box["class_name"] = "2023级小学教育2班"
+                ref_resp = await client.post("/api/auth/profile/refresh")
+                self.assertEqual(ref_resp.status, 200)
+                ref_json = await ref_resp.json()
+                self.assertEqual(ref_json["user_profile"]["class_name"], "2023级小学教育2班")
+                self.assertEqual(ref_json["state"]["user_profile"]["class_name"], "2023级小学教育2班")
             finally:
                 await client.close()
 

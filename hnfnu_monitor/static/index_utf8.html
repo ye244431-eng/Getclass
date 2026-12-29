@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>hnfnu-monitor · EAMS 选课工作台</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23156c54'/%3E%3Cpath d='M8 16l5 5 11-11' fill='none' stroke='white' stroke-width='3'/%3E%3C/svg%3E">
-  <link rel="stylesheet" href="/workbench.css?v=20261228-1">
+  <link rel="stylesheet" href="/workbench.css?v=20261229-1">
 </head>
 <body>
   <!-- Sticky Top Header Bar -->
@@ -364,22 +364,61 @@
             </div>
             <div class="card-body">
               <div id="login-panel-qr" class="qr-login-panel">
-                <div class="qr-stage">
-                  <div id="qr-img-placeholder" class="qr-placeholder">点击右侧按钮获取扫码登录二维码</div>
-                  <img id="qr-login-img" class="qr-code-img" alt="扫码登录二维码" hidden>
-                </div>
-                <div class="qr-side">
-                  <div class="qr-head-row">
-                    <strong id="qr-provider-title">微信扫码登录</strong>
-                    <span id="qr-status-pill" class="pill UNKNOWN">待获取</span>
+                <div class="qr-login-main">
+                  <div class="qr-stage">
+                    <div id="qr-img-placeholder" class="qr-placeholder">点击右侧按钮获取扫码登录二维码</div>
+                    <img id="qr-login-img" class="qr-code-img" alt="扫码登录二维码" hidden>
                   </div>
-                  <p id="qr-status-text" class="subtle qr-desc">点击「获取 / 刷新二维码」，用微信扫一扫确认后自动接管 EAMS 会话。</p>
-                  <div class="page-actions">
-                    <button id="qr-start-btn" class="btn btn-primary" type="button">获取 / 刷新二维码</button>
-                    <button id="qr-cancel-btn" class="btn" type="button" disabled>取消扫码</button>
-                    <button id="qr-embedded-btn" class="btn btn-accent-soft" type="button" hidden>在内置教务页扫码</button>
+                  <div class="qr-side">
+                    <div class="qr-head-row">
+                      <strong id="qr-provider-title">微信扫码登录</strong>
+                      <span id="qr-status-pill" class="pill UNKNOWN">待获取</span>
+                    </div>
+                    <p id="qr-status-text" class="subtle qr-desc">点击「获取 / 刷新二维码」，用微信扫一扫确认后自动接管 EAMS 会话。</p>
+                    <div class="page-actions">
+                      <button id="qr-start-btn" class="btn btn-primary" type="button">获取 / 刷新二维码</button>
+                      <button id="qr-cancel-btn" class="btn" type="button" disabled>取消扫码</button>
+                      <button id="qr-embedded-btn" class="btn btn-accent-soft" type="button" hidden>在内置教务页扫码</button>
+                    </div>
                   </div>
                 </div>
+
+                <aside id="qr-user-card" class="qr-user-card" aria-label="扫码登录个人信息">
+                  <div class="qr-user-head">
+                    <div id="qr-user-avatar" class="qr-user-avatar" aria-hidden="true">
+                      <svg class="nav-icon" viewBox="0 0 24 24"><circle cx="12" cy="8" r="4"/><path d="M4 20a8 8 0 0 1 16 0"/></svg>
+                    </div>
+                    <div class="qr-user-identity">
+                      <div id="qr-user-heading" class="qr-user-heading">个人信息</div>
+                      <div id="qr-user-sub" class="qr-user-sub">扫码登录后自动读取姓名、学号、学院与班级</div>
+                    </div>
+                    <button id="refresh-profile-btn" class="btn icon-btn-sm" type="button" title="刷新个人信息" aria-label="刷新个人信息" hidden>
+                      <svg class="nav-icon icon-sm" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><path d="M21 3v6h-6"/></svg>
+                    </button>
+                  </div>
+                  <div class="qr-user-fields">
+                    <div class="qr-user-field">
+                      <span class="qr-user-label">姓名</span>
+                      <span id="qr-user-name" class="qr-user-val is-empty">-</span>
+                    </div>
+                    <div class="qr-user-field">
+                      <span class="qr-user-label">学号</span>
+                      <span id="qr-user-id" class="qr-user-val is-empty">-</span>
+                    </div>
+                    <div class="qr-user-field">
+                      <span class="qr-user-label">学院</span>
+                      <span id="qr-user-college" class="qr-user-val is-empty">-</span>
+                    </div>
+                    <div class="qr-user-field">
+                      <span class="qr-user-label">班级</span>
+                      <span id="qr-user-class" class="qr-user-val is-empty">-</span>
+                    </div>
+                    <div id="qr-user-extra-row" class="qr-user-field" hidden>
+                      <span class="qr-user-label">专业 / 年级</span>
+                      <span id="qr-user-extra" class="qr-user-val">-</span>
+                    </div>
+                  </div>
+                </aside>
               </div>
             </div>
           </div>
@@ -939,6 +978,6 @@
     </main>
   </div>
 
-  <script src="/workbench.js?v=20261228-1" defer></script>
+  <script src="/workbench.js?v=20261229-1" defer></script>
 </body>
 </html>

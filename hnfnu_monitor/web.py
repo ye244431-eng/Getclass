@@ -147,6 +147,35 @@ class WebMonitorController:
 
     @property
 
+    def user_profile(self) -> dict[str, str] | None:
+
+        if not self.authenticated or self._browser is None:
+            return None
+        profile = getattr(self._browser, "user_profile", None)
+        return dict(profile) if isinstance(profile, dict) and profile else None
+
+    async def _ensure_user_profile(self, session: object, *, force: bool = False) -> dict[str, str] | None:
+        if not hasattr(session, "fetch_user_profile"):
+            return None
+        existing = getattr(session, "user_profile", None)
+        if not force and getattr(session, "_profile_attempted", False):
+            return existing
+        if (
+            not force
+            and isinstance(existing, dict)
+            and existing.get("name")
+            and existing.get("student_id")
+            and existing.get("college")
+            and existing.get("class_name")
+        ):
+            return existing
+        try:
+            return await asyncio.wait_for(session.fetch_user_profile(force=force), timeout=6.0)
+        except Exception:
+            return getattr(session, "user_profile", None)
+
+    @property
+
     def session_ready(self) -> bool:
 
         return self._browser is not None and self._browser.ready
@@ -193,6 +222,7 @@ class WebMonitorController:
                 if not cookies_loaded or cookie_source in {"", "edge"}:
                     await browser.sync_edge_cookies()
                     synced_from_edge = True
+                await self._ensure_user_profile(browser, force=synced_from_edge)
                 if not self._config.course_list_url and hasattr(browser, "discover_election_urls"):
                     try:
                         discovered = await browser.discover_election_urls()
@@ -279,6 +309,8 @@ class WebMonitorController:
 
                 source = f"{await session.sync_edge_cookies()} Edge cookies"
 
+            await self._ensure_user_profile(session)
+
             if hasattr(session, "warm_selection_context"):
                 try:
                     await asyncio.wait_for(
@@ -323,6 +355,7 @@ class WebMonitorController:
         course_count_url: str = "",
         auto_discover: bool = True,
     ) -> dict[str, object]:
+        await self._ensure_user_profile(session)
         discovered: dict[str, object] = {}
         next_list = course_list_url.strip() or self._config.course_list_url
         next_count = course_count_url.strip() or self._config.course_count_url
@@ -418,6 +451,19 @@ class WebMonitorController:
         if self._browser is not None and hasattr(self._browser, "cancel_qr_login"):
             self._browser.cancel_qr_login()
         return {"status": "idle", "message": "已取消扫码登录。"}
+
+    async def refresh_user_profile(self) -> dict[str, object]:
+        async with self._operation_lock:
+            if not self.authenticated or self._browser is None:
+                raise RuntimeError("请先登录 EAMS 后再刷新个人信息。")
+            profile = await self._ensure_user_profile(self._browser, force=True)
+            if profile:
+                parts = [profile.get("name", ""), profile.get("student_id", ""), profile.get("college", ""), profile.get("class_name", "")]
+                summary = " · ".join(item for item in parts if item)
+                self._last_action = f"已刷新个人信息：{summary}" if summary else "已刷新个人信息。"
+            else:
+                self._last_action = "当前未能从教务系统读取到学籍详细信息，请确认会话有效后重试。"
+            return {"user_profile": profile, "message": self._last_action}
 
     async def sync_embedded_session(
         self,
@@ -1013,6 +1059,7 @@ class WebMonitorController:
             "waiting": monitor.waiting if monitor else {},
             "started_at": self._sys_metrics.started_at_iso,
             "cookie_source": getattr(self._browser, "_cookie_source", "") if self._browser else "",
+            "user_profile": self.user_profile,
 
         }
 
@@ -1607,6 +1654,23 @@ async def auth_qr_cancel(request: web.Request) -> web.Response:
     return web.json_response({"qr": result, "message": result["message"]})
 
 
+async def auth_profile_refresh(request: web.Request) -> web.Response:
+    controller: WebMonitorController = request.app[CONTROLLER_KEY]
+    try:
+        result = await controller.refresh_user_profile()
+        return web.json_response(
+            {
+                "message": result["message"],
+                "user_profile": result["user_profile"],
+                "state": controller.state(),
+            }
+        )
+    except (ValueError, RuntimeError, TypeError) as error:
+        return web.json_response({"error": str(error)}, status=400)
+    except Exception as error:
+        return web.json_response({"error": f"刷新个人信息失败：{error}"}, status=500)
+
+
 async def auth_embedded_sync(request: web.Request) -> web.Response:
     controller: WebMonitorController = request.app[CONTROLLER_KEY]
     try:
@@ -1873,6 +1937,7 @@ def create_app(config_path: Path, profile_dir: Path, database: Path, access_toke
     app.router.add_post("/api/auth/qr/status", auth_qr_status)
     app.router.add_get("/api/auth/qr/status", auth_qr_status)
     app.router.add_post("/api/auth/qr/cancel", auth_qr_cancel)
+    app.router.add_post("/api/auth/profile/refresh", auth_profile_refresh)
     app.router.add_post("/api/auth/embedded/sync", auth_embedded_sync)
 
     app.router.add_post("/api/check", check_once)

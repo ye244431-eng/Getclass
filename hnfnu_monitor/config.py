@@ -20,6 +20,10 @@ WECHAT_QR_HOSTS = frozenset(
 )
 ELECT_COURSE_PATH = "/eams/stdElectCourse"
 EAMS_HOME_URL = "https://jwgl.hnfnu.edu.cn:9080/eams/home.action"
+EAMS_HOME_EXT_URL = "https://jwgl.hnfnu.edu.cn:9080/eams/homeExt.action"
+EAMS_STD_DETAIL_URL = "https://jwgl.hnfnu.edu.cn:9080/eams/stdDetail.action"
+EAMS_STD_DETAIL_INNER_URL = "https://jwgl.hnfnu.edu.cn:9080/eams/stdDetail!innerIndex.action"
+EAMS_SECURITY_MY_URL = "https://jwgl.hnfnu.edu.cn:9080/eams/security/my.action"
 MIN_POLL_INTERVAL_SECONDS = 1
 MIN_FAST_POLL_INTERVAL_SECONDS = 1
 FIXED_REQUEST_INTERVAL_SECONDS = 1.5
